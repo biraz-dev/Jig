@@ -298,8 +298,8 @@ async function taskToNote(scene, listCount, complete) {
   await canvasFocus(scene.page);
   await key(scene.page, "Escape"); await key(scene.page, "Control+Alt+2");
   const strip = listCount + (listCount > 1 ? 3 : 1);
-  await tab(scene.page, headerTargets + strip + 2 + (complete ? 5 : 6));
-  await key(scene.page, "Space"); // Dated first row's Edit opens the unified Name field.
+  await tab(scene.page, headerTargets + strip + 2 + (complete ? 4 : 5));
+  await key(scene.page, "Enter"); // The first row's title opens the unified Name field.
   await tab(scene.page, (listCount > 1 ? listCount : 0) + (complete ? 9 : 10)); // Due/picker, Start/picker, Remove, Details, lists, optional Featured, Save, Cancel, To note.
   await key(scene.page, "Space");
 }
@@ -345,8 +345,8 @@ try {
   assert.equal(firstTask.text, "Sample: plan exhibition", "First-use work must save as personal data");
   await canvasFocus(current.page);
   await key(current.page, "Escape"); await key(current.page, "Control+Alt+2");
-  await tab(current.page, headerTargets + 8); // Header, tabs2, commands2, star/checkbox/×/date.
-  await key(current.page, "Space");
+  await tab(current.page, headerTargets + 8); // Header, tabs2, commands2, star/checkbox/×/title.
+  await key(current.page, "Enter"); await tab(current.page); // Name -> Due.
   await typeBody(current.page, "2026-11-02"); await tab(current.page, 2); // Due picker, then Start.
   await typeBody(current.page, "2026-10-30"); await key(current.page, "Enter");
   await current.page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).tasks[0].start != null, storageKey);
@@ -360,7 +360,7 @@ try {
   for (const cancel of [true, false]) {
     await canvasFocus(current.page);
     await key(current.page, "Escape"); await key(current.page, "Control+Alt+2");
-    await tab(current.page, headerTargets + 9); await key(current.page, "Space");
+    await tab(current.page, headerTargets + 9); await key(current.page, "Enter"); await tab(current.page); // Title -> Name -> Due.
     await typeBody(current.page, "2026-11-05"); await tab(current.page, 2);
     await typeBody(current.page, "2026-11-01");
     await expectState(current.page, plan, "Changing a date form must not partially change the saved schedule");
@@ -388,7 +388,7 @@ try {
   await canvasFocus(current.page); await key(current.page, "Escape"); await key(current.page, "Control+Alt+2");
   await tab(current.page, headerTargets + 8); // Dated row's color control, after the boxed ×.
   const colorPoint = await focusedButtonRect(current.page);
-  await tab(current.page); await key(current.page, "Space"); // Date opens the unified editor on Due.
+  await tab(current.page); await key(current.page, "Enter"); await tab(current.page); // Title opens Name; Tab selects Due.
   await typeBody(current.page, "2026-11-06");
   await current.page.mouse.click(colorPoint.x, colorPoint.y); await paint(current.page);
   await expectState(current.page, plan, "Clicking a row control outside the editor must cancel its unfinished date without saving");
@@ -398,12 +398,12 @@ try {
   // transfers egui keyboard focus from an editor that has just disappeared.
   await canvasFocus(current.page); await key(current.page, "Escape"); await key(current.page, "Control+Alt+2");
   await tab(current.page, headerTargets + 8); await key(current.page, "Space");
-  await tab(current.page, 4); await key(current.page, "Space"); // date, Edit, None, Rose.
+  await tab(current.page, 3); await key(current.page, "Space"); // Title, None, Rose; no Date/Edit buttons.
   await current.page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).tasks[0].color === "rose", storageKey);
   const recolored = structuredClone(plan); recolored.tasks[0].color = "rose";
   await expectState(current.page, recolored, "A color change must retain the committed dates and every other record");
   await canvasFocus(current.page); await key(current.page, "Escape"); await key(current.page, "Control+Alt+2");
-  await tab(current.page, headerTargets + 9); await key(current.page, "Space");
+  await tab(current.page, headerTargets + 9); await key(current.page, "Enter"); await tab(current.page); // Title -> Name -> Due.
   await typeBody(current.page, "2026-11-06");
   await current.page.waitForFunction(() => JSON.parse(sessionStorage.getItem("jig.drafts.v1"))?.schedule?.due === "2026-11-06");
   await boot(current, true, false);
@@ -668,30 +668,31 @@ try {
   await boot(current, true); await expectState(current.page, imported);
   await current.context.close();
 
-  progress("cancel a Task edit when immediately clicking another task's Edit");
+  progress("cancel a Task edit when immediately double-clicking another task's title");
   const race = structuredClone(taskFixture);
   race.tasks[0].complete = false; delete race.tasks[1].list_id;
   current = await open("notes-task-edit-safety", race);
   await canvasFocus(current.page);
   await key(current.page, "Escape"); await key(current.page, "Control+Alt+2");
-  await tab(current.page, headerTargets + 13); await key(current.page, "Space"); // First row Edit, after ×.
+  await tab(current.page, headerTargets + 12); await key(current.page, "Enter"); // First row title, after Color.
   const details = await taskGanttButtonPoint(current.page, "details");
   await current.page.mouse.click(details.x, details.y); await paint(current.page);
   const reviewedBody = "Sample: fired test\nReviewed details\nFinal character: Z";
   await typeTaskDetails(current.page, reviewedBody.slice(0, -1));
   // Changing multiline text can shrink the inline editor and move later rows.
-  // Measure the actual second Edit after the draft has reached its final height.
-  await tab(current.page, 12); // Details -> lists2, Star/Save/Cancel/To note, then row2 Edit.
-  const otherEdit = await focusedButtonRect(current.page);
+  // Measure the other title beside its Color control after the draft reaches its final height.
+  await tab(current.page, 10); // Details -> lists2, Star/Save/Cancel/To note, then row2 Star/complete/×/Color.
+  const otherColor = await focusedButtonRect(current.page);
+  const otherTitle = { x: otherColor.right + 35, y: otherColor.y };
   const settledDetails = await taskGanttButtonPoint(current.page, "details");
   await current.page.mouse.click(settledDetails.x, settledDetails.y); await paint(current.page);
   await expectEditorText(current.page, reviewedBody.slice(0, -1)); await key(current.page, "Control+End");
-  console.log("Unified task edit-switch pointer target:", JSON.stringify(otherEdit));
+  console.log("Unified task title-switch pointer target:", JSON.stringify(otherTitle));
   await current.page.keyboard.type("Z");
-  await current.page.mouse.click(otherEdit.x, otherEdit.y); // No paint after the final old-field character.
+  await current.page.mouse.dblclick(otherTitle.x, otherTitle.y, { delay: 80 }); // No paint before the first click after the final old-field character.
   await paint(current.page);
   await expectEditorText(current.page, race.tasks[1].text);
-  await expectState(current.page, race, "Editing another task must discard the old draft without changing either saved record");
+  await expectState(current.page, race, "Double-clicking another task title must discard the old draft without changing either saved record");
   await current.page.waitForFunction(() => {
     const draft = JSON.parse(sessionStorage.getItem("jig.drafts.v1"));
     return !draft?.task && !draft?.schedule;
@@ -700,7 +701,7 @@ try {
 
   progress("route each queued character once within the unified Task editor and recover its full details");
   await canvasFocus(current.page); await key(current.page, "Control+Alt+2");
-  await tab(current.page, headerTargets + 13); await key(current.page, "Space");
+  await tab(current.page, headerTargets + 12); await key(current.page, "Enter");
   const firstDetails = await taskGanttButtonPoint(current.page, "details");
   await current.page.mouse.click(firstDetails.x, firstDetails.y); await paint(current.page);
   await typeTaskDetails(current.page, reviewedBody);
@@ -734,7 +735,7 @@ try {
   await expectState(current.page, reviewed, "Explicit Save must commit the complete original Task edit without changing the other task");
   await undo(current, race);
   await canvasFocus(current.page); await key(current.page, "Control+Alt+2");
-  await tab(current.page, headerTargets + 13); await key(current.page, "Space");
+  await tab(current.page, headerTargets + 12); await key(current.page, "Enter");
   await typeBody(current.page, "Sample: cancelled Data-navigation name");
   await attemptOpenLocal(current);
   await expectState(current.page, race, "Clicking Data must cancel an existing Task edit without silently saving or removing records");

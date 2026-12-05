@@ -23,7 +23,7 @@ use eframe::egui::emath::GuiRounding;
 use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Stroke, TextEdit, Ui};
 use info::InfoPage;
 use jig::{
-    model::{State, TaskColor, MAX_TASK_LISTS},
+    model::{State, TaskColor},
     spreadsheet::{self, CellAddr, Workbook},
     timeline,
 };
@@ -72,7 +72,7 @@ struct ScheduleDraft {
     original: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TaskEditorTarget {
     Task(u64),
     Deadline(u64),
@@ -86,6 +86,10 @@ enum TaskDateField {
 
 fn task_selection_id() -> egui::Id {
     egui::Id::new("task-list-selection")
+}
+
+fn task_title_id(target: TaskEditorTarget) -> egui::Id {
+    egui::Id::new(("task-title", target))
 }
 
 fn task_split_id() -> egui::Id {
@@ -191,6 +195,14 @@ struct TaskDragPayload {
     lists: Vec<u64>,
 }
 
+#[derive(Clone)]
+struct TaskListDragPayload {
+    id: u64,
+    order: Vec<jig::model::TaskList>,
+    selected: Vec<u64>,
+    active: u64,
+}
+
 struct TaskDropRow {
     id: u64,
     list_id: u64,
@@ -235,6 +247,7 @@ pub struct BrowserApp {
     task_edit_original: Option<String>,
     task_editor_rect: Option<(egui::Rect, egui::Rect)>,
     task_outside_check_pass: Option<u64>,
+    task_edit_handoff: bool,
     task_calendar_rect: Option<egui::Rect>,
     task_calendar_header_rect: Option<egui::Rect>,
     focus_task_input: bool,
@@ -248,6 +261,8 @@ pub struct BrowserApp {
     task_list_remove: Option<(u64, u64)>,
     task_list_tab_ids: Vec<(egui::Id, u64)>,
     last_task_list_click: Option<(u64, f64)>,
+    reveal_task_list: Option<u64>,
+    task_templates: crate::task_templates_ui::TaskTemplatesUi,
     task_color_edit: Option<u64>,
     confirm_clear_completed: bool,
     task_date_edit: Option<u64>,
@@ -389,6 +404,7 @@ impl BrowserApp {
             task_edit_original: None,
             task_editor_rect: None,
             task_outside_check_pass: None,
+            task_edit_handoff: false,
             task_calendar_rect: None,
             task_calendar_header_rect: None,
             focus_task_input: false,
@@ -402,6 +418,8 @@ impl BrowserApp {
             task_list_remove: None,
             task_list_tab_ids: Vec::new(),
             last_task_list_click: None,
+            reveal_task_list: None,
+            task_templates: crate::task_templates_ui::TaskTemplatesUi::default(),
             task_color_edit: None,
             confirm_clear_completed: false,
             task_date_edit: None,
@@ -882,6 +900,9 @@ impl BrowserApp {
     }
 
     fn reset_document_session(&mut self) {
+        self.task_templates.cancel();
+        self.reveal_task_list = None;
+        egui::DragAndDrop::clear_payload(&self.ctx);
         self.task_selection = None;
         self.reveal_task_selection = false;
         self.task_area_drag = None;
@@ -932,6 +953,11 @@ impl BrowserApp {
     }
 
     fn step_history(&mut self, ctx: &egui::Context, redo: bool) {
+        if egui::DragAndDrop::has_payload_of_type::<TaskListDragPayload>(ctx) {
+            self.cancel_task_note_drag(ctx);
+            ctx.request_repaint();
+            return;
+        }
         if self.cancel_task_area_split(ctx) {
             ctx.request_repaint();
             return;
@@ -1007,6 +1033,9 @@ impl BrowserApp {
     }
 
     fn reset_editors(&mut self) {
+        self.task_templates.cancel();
+        self.reveal_task_list = None;
+        egui::DragAndDrop::clear_payload(&self.ctx);
         self.task_area_drag = None;
         self.draft_undo_group = false;
         self.sync_draft(true);
@@ -1618,6 +1647,7 @@ impl BrowserApp {
     }
 
     fn select_task_list(&mut self, id: u64, combine: bool, ctx: &egui::Context) {
+        self.task_templates.cancel();
         if self.pending_task_input.is_some() {
             self.deferred_task_list = Some((id, combine));
             ctx.request_repaint();
@@ -1666,12 +1696,244 @@ impl BrowserApp {
     }
 
     fn begin_task_list_rename(&mut self, id: u64, ctx: &egui::Context) {
+        self.cancel_task_note_drag(ctx);
+        self.task_templates.cancel();
         if let Some(list) = self.state.task_list(id) {
             self.task_list_rename = Some(id);
             self.task_list_name = list.name.clone();
             self.focus_task_list_name = true;
             self.task_list_remove = None;
             ctx.request_repaint();
+        }
+    }
+
+    fn apply_task_template_action(
+        &mut self,
+        action: crate::task_templates_ui::TemplateAction,
+        ctx: &egui::Context,
+    ) {
+        use crate::task_templates_ui::TemplateAction;
+        crate::text_input::consume_opening_keys(ctx);
+        self.cancel_task_note_drag(ctx);
+        self.task_list_remove = None;
+        self.last_task_list_click = None;
+        match action {
+            TemplateAction::NewList => {
+                let name = (1..)
+                    .map(|number| format!("List {number}"))
+                    .find(|name| {
+                        !self
+                            .state
+                            .task_lists
+                            .iter()
+                            .any(|list| list.name.eq_ignore_ascii_case(name))
+                    })
+                    .unwrap_or_else(|| "New list".into());
+                match self.state.add_task_list(&name) {
+                    Ok(id) => {
+                        self.changed();
+                        self.select_task_list(id, false, ctx);
+                        self.begin_task_list_rename(id, ctx);
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            TemplateAction::UseTemplate(id) => {
+                let Some(template) = self
+                    .state
+                    .task_list_templates
+                    .iter()
+                    .find(|template| template.id == id)
+                else {
+                    self.status = "Task-list template not found".into();
+                    return;
+                };
+                let name =
+                    crate::task_templates_ui::available_list_name(&self.state, &template.name);
+                match self.state.instantiate_task_list_template(id, &name) {
+                    Ok(list) => {
+                        self.changed();
+                        let save_error = self.dirty.then(|| self.status.clone());
+                        if save_error.is_none() {
+                            self.status = format!("Created {name} from template. Tasks start unchecked and without dates.");
+                        }
+                        self.select_task_list(list, false, ctx);
+                        if let Some(error) = save_error {
+                            self.status = error;
+                        }
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            TemplateAction::RemoveTemplate(id) => {
+                let result = self.state.remove_task_list_template(id);
+                self.apply(result);
+            }
+            TemplateAction::SaveTemplate { list_id, name } => {
+                if self.pending_task_input.is_some()
+                    || self.has_task_draft()
+                    || self.has_schedule_draft()
+                {
+                    self.status =
+                        "Save or cancel unfinished task edits before saving a list template."
+                            .into();
+                    ctx.request_repaint();
+                    return;
+                }
+                match self.state.save_task_list_template(list_id, &name) {
+                    Ok(_) => {
+                        self.task_templates.cancel();
+                        self.changed();
+                        if !self.dirty {
+                            self.status = format!("Saved template {name}. Reuse it from +.");
+                        }
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn move_task_list(&mut self, id: u64, position: usize, ctx: &egui::Context) {
+        match self.state.move_task_list(id, position) {
+            Ok(true) => {
+                self.last_task_list_click = None;
+                self.task_list_remove = None;
+                self.reveal_task_list = Some(id);
+                if let Some((widget, _)) =
+                    self.task_list_tab_ids.iter().find(|(_, list)| *list == id)
+                {
+                    ctx.memory_mut(|memory| memory.request_focus(*widget));
+                }
+                self.changed();
+                ctx.request_repaint();
+            }
+            Ok(false) => {}
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn task_list_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.tasks_workspace
+            || self.sheet_workspace
+            || self.notes_workspace
+            || self.draft_workspace
+            || ctx.memory(|memory| memory.any_popup_open())
+            || egui::DragAndDrop::has_payload_of_type::<TaskListDragPayload>(ctx)
+        {
+            return;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let Some(id) = self
+            .task_list_tab_ids
+            .iter()
+            .find(|(widget, _)| Some(*widget) == focused)
+            .map(|(_, id)| *id)
+        else {
+            return;
+        };
+        let Some(index) = self.state.task_lists.iter().position(|list| list.id == id) else {
+            return;
+        };
+        let direction = ctx.input_mut(|input| {
+            let event = input.events.iter().position(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::ArrowLeft | egui::Key::ArrowRight, pressed: true, modifiers, .. }
+                if modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.mac_cmd
+            ))?;
+            match input.events.remove(event) {
+                egui::Event::Key { key: egui::Key::ArrowLeft, .. } => Some(-1),
+                _ => Some(1),
+            }
+        });
+        if let Some(direction) = direction {
+            let position = (index as isize + direction)
+                .clamp(0, self.state.task_lists.len() as isize - 1)
+                as usize
+                + 1;
+            self.move_task_list(id, position, ctx);
+        }
+    }
+
+    fn task_list_drop_zone(&mut self, ui: &mut Ui, rect: egui::Rect, tabs: &[(u64, egui::Rect)]) {
+        let cancelled = ui.input(|input| {
+            !input.focused
+                || input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Touch {
+                            phase: egui::TouchPhase::Cancel,
+                            ..
+                        }
+                    )
+                })
+                || input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::PointerGone))
+                    && !input.pointer.button_released(egui::PointerButton::Primary)
+        });
+        if cancelled {
+            self.cancel_task_note_drag(ui.ctx());
+            return;
+        }
+        if rect.width() < 3.0 || rect.height() < 3.0 {
+            return;
+        }
+        let response = ui.interact(
+            rect,
+            ui.id().with("task-list-drop-zone"),
+            egui::Sense::hover(),
+        );
+        let Some(drag) = response.dnd_hover_payload::<TaskListDragPayload>() else {
+            return;
+        };
+        if drag.order != self.state.task_lists
+            || drag.selected != self.selected_task_lists
+            || drag.active != self.active_task_list
+        {
+            self.cancel_task_note_drag(ui.ctx());
+            return;
+        }
+        let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) else {
+            return;
+        };
+        let remaining: Vec<_> = tabs.iter().filter(|(id, _)| *id != drag.id).collect();
+        let insertion = remaining
+            .iter()
+            .position(|(_, tab)| pointer.x < tab.center().x)
+            .unwrap_or(remaining.len());
+        let line = remaining
+            .get(insertion)
+            .map(|(_, tab)| tab.left() - 2.0)
+            .or_else(|| remaining.last().map(|(_, tab)| tab.right() + 2.0));
+        if let Some(line) = line {
+            ui.painter().vline(
+                line.clamp(rect.left(), rect.right()),
+                rect.y_range(),
+                Stroke::new(2.0_f32, web_theme::colors(ui.ctx()).accent),
+            );
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            ui.ctx().stop_dragging();
+            self.move_task_list(drag.id, insertion + 1, ui.ctx());
+        } else {
+            let edge = if pointer.x < rect.left() + 20.0 {
+                1.0
+            } else if pointer.x > rect.right() - 20.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            if edge != 0.0 {
+                ui.scroll_with_delta(egui::vec2(
+                    edge * 220.0 * ui.input(|input| input.stable_dt.min(0.05)),
+                    0.0,
+                ));
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -1695,6 +1957,8 @@ impl BrowserApp {
         let lists = self.state.task_lists.clone();
         let mut reveal_tabs = false;
         let mut confirm_remove = false;
+        let mut template_action = None;
+        let had_template_form = self.task_templates.has_form();
         let strip = ui.horizontal(|ui| {
             let controls = if lists.len() > 1 { 148.0 } else { 76.0 };
             let natural_width = lists.iter().map(|list| {
@@ -1709,8 +1973,9 @@ impl BrowserApp {
                         .id_salt("task-list-tabs")
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for (index, list) in lists.iter().enumerate() {
+                            let mut tabs = Vec::new();
+                            let row = ui.horizontal(|ui| {
+                                for list in &lists {
                                     let selected = self.selected_task_lists.contains(&list.id);
                                     let active = selected && self.active_task_list == list.id;
                                     let text = RichText::new(&list.name);
@@ -1719,10 +1984,11 @@ impl BrowserApp {
                                     } else {
                                         text
                                     })
+                                    .sense(egui::Sense::click_and_drag())
                                     .truncate()
                                     .selected(selected);
                                     if selected && self.selected_task_lists.len() > 1 {
-                                        button = button.fill(web_theme::task_list_fill_for(ui.ctx(), index));
+                                        button = button.fill(web_theme::task_list_fill_for_id(ui.ctx(), &lists, list.id));
                                     }
                                     if active {
                                         button = button.stroke(Stroke::new(1.0_f32, palette.accent));
@@ -1732,23 +1998,45 @@ impl BrowserApp {
                                     let response = ui.push_id(("task-list-tab", list.id), |ui| {
                                         ui.add_sized([width, 30.0], button)
                                     }).inner;
+                                    tabs.push((list.id, response.rect));
                                     self.task_list_tab_ids.push((response.id, list.id));
-                                    if response.gained_focus() {
+                                    if response.gained_focus() || self.reveal_task_list == Some(list.id) {
+                                        self.reveal_task_list = None;
                                         response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
                                         reveal_tabs = true;
+                                    }
+                                    if response.hovered() && lists.len() > 1 {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                                    }
+                                    if response.drag_started() && ui.input(|input| input.pointer.primary_down()) && lists.len() > 1 {
+                                        self.last_task_list_click = None;
+                                        self.task_list_remove = None;
+                                        egui::DragAndDrop::set_payload(ui.ctx(), TaskListDragPayload {
+                                            id: list.id,
+                                            order: lists.clone(),
+                                            selected: self.selected_task_lists.clone(),
+                                            active: self.active_task_list,
+                                        });
+                                    }
+                                    let dragging = egui::DragAndDrop::has_payload_of_type::<TaskListDragPayload>(ui.ctx());
+                                    if response.has_focus() {
+                                        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, egui::EventFilter {
+                                            horizontal_arrows: true,
+                                            ..Default::default()
+                                        }));
                                     }
                                     let pointer_tab_click = pointer_clicked
                                         && response.clicked_by(egui::PointerButton::Primary)
                                         && response.interact_pointer_pos().is_some_and(|position| response.rect.contains(position));
-                                    if pointer_tab_click {
+                                    if pointer_tab_click && !dragging {
                                         self.last_task_list_click = Some((list.id, click_time));
                                     }
-                                    let shift_key = response.has_focus()
+                                    let shift_key = !dragging && response.has_focus()
                                         && ui.input_mut(|input| {
                                             input.consume_key(egui::Modifiers::SHIFT, egui::Key::Space)
                                                 || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
                                         });
-                                    if response.clicked() || shift_key {
+                                    if !dragging && (response.clicked() || shift_key) {
                                         response.request_focus();
                                         let combine = self.task_lists_combine
                                             || shift_key
@@ -1756,6 +2044,7 @@ impl BrowserApp {
                                         self.select_task_list(list.id, combine, ui.ctx());
                                     }
                                     if response.double_clicked()
+                                        && !dragging
                                         && pointer_tab_click
                                         && previous_click.is_some_and(|(id, time)| id == list.id && time != click_time)
                                         && !self.task_lists_combine
@@ -1764,34 +2053,18 @@ impl BrowserApp {
                                         self.begin_task_list_rename(list.id, ui.ctx());
                                     }
                                     response.on_hover_text(format!(
-                                        "{} · Click to show · Shift-click to combine · Double-click or {} to rename{}",
+                                        "{} · Drag to reorder · Alt+Left/Right when focused · Click to show · Shift-click to combine · Double-click or {} to rename{}",
                                         list.name,
                                         self.shortcut_label(AppAction::RenameTaskList),
                                         if active { " · New tasks go here" } else { "" }
                                     ));
                                 }
                             });
+                            self.task_list_drop_zone(ui, row.response.rect.intersect(ui.clip_rect()), &tabs);
                         });
                 },
             );
-            if ui
-                .add_enabled(lists.len() < MAX_TASK_LISTS, egui::Button::new("+").min_size(egui::vec2(26.0, 30.0)))
-                .on_hover_text("Add a task list · Maximum five")
-                .clicked()
-            {
-                let name = (1..)
-                    .map(|number| format!("List {number}"))
-                    .find(|name| !lists.iter().any(|list| list.name.eq_ignore_ascii_case(name)))
-                    .unwrap_or_else(|| "New list".into());
-                match self.state.add_task_list(&name) {
-                    Ok(id) => {
-                        self.changed();
-                        self.select_task_list(id, false, ui.ctx());
-                        self.begin_task_list_rename(id, ui.ctx());
-                    }
-                    Err(error) => self.status = error,
-                }
-            }
+            template_action = self.task_templates.menu(ui, &self.state, self.active_task_list);
             if ui
                 .add_enabled(lists.len() > 1, egui::Button::new("−").min_size(egui::vec2(26.0, 30.0)))
                 .on_hover_text("Remove the active list · Click again to confirm · Its tasks move to a remaining list")
@@ -1809,6 +2082,16 @@ impl BrowserApp {
                     .on_hover_text("Tap tabs to combine lists · Shift-click also works");
             }
         });
+        if !had_template_form && self.task_templates.has_form() {
+            self.task_list_rename = None;
+            self.task_list_remove = None;
+        }
+        if let Some(action) = template_action {
+            self.apply_task_template_action(action, ui.ctx());
+        }
+        if let Some(action) = self.task_templates.show_save_form(ui, &self.state) {
+            self.apply_task_template_action(action, ui.ctx());
+        }
         if reveal_tabs {
             // The inner horizontal area consumes both scroll targets. Reveal
             // the strip vertically only after that area has finished.
@@ -2915,7 +3198,7 @@ impl BrowserApp {
             let cells = import.workbook.as_ref().map_or(0, |book| {
                 book.sheets.iter().map(|sheet| sheet.cells.len()).sum()
             });
-            let summary = format!("Import {sheets} sheets / {cells} cells, {} tasks, {} notes, {} deadlines and {} calculations? This replaces the browser's saved Jig data.", import.tasks.len(), import.notes.len(), import.deadlines.len(), import.history.len());
+            let summary = format!("Import {sheets} sheets / {cells} cells, {} tasks, {} lists, {} list templates, {} notes, {} deadlines and {} calculations? This replaces the browser's saved Jig data.", import.tasks.len(), import.task_lists.len(), import.task_list_templates.len(), import.notes.len(), import.deadlines.len(), import.history.len());
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(summary).color(palette.accent));
                 if ui.button("Confirm import").clicked() {
@@ -3295,7 +3578,12 @@ impl BrowserApp {
             && !self.task_editor_open()
             && !self.notes.owns_keyboard(ctx)
             && !ctx.memory(|memory| memory.any_popup_open())
-            && ctx.memory(|memory| memory.has_focus(task_selection_id()))
+            && ctx.memory(|memory| {
+                memory.has_focus(task_selection_id())
+                    || self
+                        .task_selection
+                        .is_some_and(|target| memory.has_focus(task_title_id(target)))
+            })
             && (!self.expanded || self.focus == 1)
     }
 
@@ -3360,6 +3648,7 @@ impl BrowserApp {
                 self.timeline.cancel_gesture();
                 self.state = next;
                 self.task_selection = Some(selected);
+                ctx.memory_mut(|memory| memory.request_focus(task_title_id(selected)));
                 self.reveal_task_selection = true;
                 self.changed();
                 ctx.request_repaint();
@@ -3373,6 +3662,23 @@ impl BrowserApp {
             return;
         }
         self.repair_task_selection(None);
+        let activate = ctx.input_mut(|input| {
+            let index = input.events.iter().position(|event| {
+                matches!(event,
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
+                    pressed: true, modifiers, .. } if *modifiers == egui::Modifiers::NONE)
+            });
+            if let Some(index) = index {
+                input.events.remove(index);
+            }
+            index.is_some()
+        });
+        if activate {
+            if let Some(target) = self.task_selection {
+                self.edit_task_target(target, ctx);
+            }
+            return;
+        }
         let key = ctx.input_mut(|input| {
             let index = input.events.iter().position(|event| matches!(event,
                 egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown,
@@ -3396,6 +3702,7 @@ impl BrowserApp {
             {
                 let next = (index as isize + direction).clamp(0, rows.len() as isize - 1) as usize;
                 self.task_selection = Some(rows[next]);
+                ctx.memory_mut(|memory| memory.request_focus(task_title_id(rows[next])));
                 self.reveal_task_selection = true;
                 ctx.request_repaint();
             }
@@ -3435,18 +3742,18 @@ impl BrowserApp {
         self.close_task_dates();
     }
 
-    fn cancel_task_if_clicked_outside(&mut self, ctx: &egui::Context) {
+    fn cancel_task_if_clicked_outside(&mut self, ctx: &egui::Context) -> bool {
         let Some((rect, viewport)) = self.task_editor_rect else {
-            return;
+            return false;
         };
         if !self.task_editor_open() || viewport != ctx.screen_rect() {
-            return;
+            return false;
         }
         let pass = ctx.cumulative_pass_nr();
         if self.task_outside_check_pass == Some(pass)
             || !ctx.input(|input| input.pointer.primary_clicked())
         {
-            return;
+            return false;
         }
         self.task_outside_check_pass = Some(pass);
         let target = self.task_edit.or(self.task_date_legacy).unwrap();
@@ -3491,6 +3798,7 @@ impl BrowserApp {
             self.cancel_task_edit();
             ctx.request_repaint();
         }
+        outside
     }
 
     fn edit_task_target(&mut self, target: TaskEditorTarget, ctx: &egui::Context) {
@@ -3683,6 +3991,7 @@ impl BrowserApp {
         self.cancel_task_area_split(ctx);
         if egui::DragAndDrop::has_payload_of_type::<TaskDragPayload>(ctx)
             || egui::DragAndDrop::has_payload_of_type::<NoteDragPayload>(ctx)
+            || egui::DragAndDrop::has_payload_of_type::<TaskListDragPayload>(ctx)
         {
             egui::DragAndDrop::clear_payload(ctx);
             ctx.stop_dragging();
@@ -4092,14 +4401,8 @@ impl BrowserApp {
                     .map(|(index, _)| index)
             });
             let combined = self.selected_task_lists.len() > 1;
-            let list_index = self
-                .state
-                .task_lists
-                .iter()
-                .position(|list| list.id == row.list_id)
-                .unwrap_or(0);
             let fill = if combined {
-                web_theme::task_list_fill_for(ui.ctx(), list_index)
+                web_theme::task_list_fill_for_id(ui.ctx(), &self.state.task_lists, row.list_id)
             } else {
                 Color32::TRANSPARENT
             };
@@ -4251,27 +4554,52 @@ impl BrowserApp {
                                     } else {
                                         palette.text
                                     });
-                                    let title =
-                                        ui.add(
-                                            egui::Label::new(if row.complete {
-                                                text.strikethrough()
-                                            } else {
-                                                text
-                                            })
-                                            .sense(
-                                                egui::Sense::click().difference(
-                                                    egui::Sense::focusable_noninteractive(),
-                                                ),
-                                            ),
+                                    let label = ui.add(
+                                        egui::Label::new(if row.complete {
+                                            text.strikethrough()
+                                        } else {
+                                            text
+                                        })
+                                        .sense(egui::Sense::hover()),
+                                    );
+                                    let title = ui
+                                        .interact(
+                                            label.rect,
+                                            task_title_id(target),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_text(
+                                            "Double-click to edit · Enter when selected",
                                         );
-                                    if title.clicked() {
-                                        self.select_task_row(
-                                            target,
-                                            ui.ctx(),
-                                            !title.double_clicked(),
-                                        );
+                                    title.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            ui.is_enabled(),
+                                            &row.title,
+                                        )
+                                    });
+                                    if title.gained_focus() || title.clicked() {
+                                        self.select_task_row(target, ui.ctx(), false);
                                     }
-                                    if title.double_clicked() {
+                                    if title.clicked() {
+                                        title.request_focus();
+                                    }
+                                    if title.has_focus() {
+                                        ui.memory_mut(|memory| {
+                                            memory.set_focus_lock_filter(
+                                                title.id,
+                                                egui::EventFilter {
+                                                    vertical_arrows: true,
+                                                    ..Default::default()
+                                                },
+                                            )
+                                        });
+                                    }
+                                    if title.double_clicked()
+                                        || title.clicked() && self.task_edit_handoff
+                                        || title.clicked()
+                                            && !ui.input(|input| input.pointer.any_click())
+                                    {
                                         self.edit_task_target(target, ui.ctx());
                                     }
                                     if combined {
@@ -4283,34 +4611,16 @@ impl BrowserApp {
                                             );
                                         }
                                     }
-                                    let date = row
+                                    if let Some(date) = row
                                         .deadline
                                         .and_then(|id| deadline_dates.get(&id))
                                         .map(|at| {
                                             at.with_timezone(&Local)
                                                 .format("%d %b · %H:%M")
                                                 .to_string()
-                                        });
-                                    if ui.small_button(date.as_deref().unwrap_or("date")).clicked()
+                                        })
                                     {
-                                        if let Some(id) = row.task {
-                                            self.begin_task_date(id, false);
-                                        } else if let Some(id) = row.deadline {
-                                            self.begin_legacy_date(id);
-                                        }
-                                    }
-                                    if ui.small_button("edit").clicked() {
-                                        if let Some(id) = row.task {
-                                            self.edit_task_target(
-                                                TaskEditorTarget::Task(id),
-                                                ui.ctx(),
-                                            );
-                                        } else if let Some(id) = row.deadline {
-                                            self.edit_task_target(
-                                                TaskEditorTarget::Deadline(id),
-                                                ui.ctx(),
-                                            );
-                                        }
+                                        ui.label(RichText::new(date).small().color(palette.muted));
                                     }
                                     if ui
                                         .add_enabled(
@@ -4344,7 +4654,9 @@ impl BrowserApp {
                                 !header.response.double_clicked(),
                             );
                         }
-                        if header.response.double_clicked() {
+                        if header.response.double_clicked()
+                            || header.response.clicked() && self.task_edit_handoff
+                        {
                             self.edit_task_target(target, ui.ctx());
                         }
                         if ui.rect_contains_pointer(header.response.rect)
@@ -5248,6 +5560,7 @@ impl eframe::App for BrowserApp {
                 .is_some_and(|id| TextEdit::load_state(ctx, id).is_some());
         let protect = sheet_input
             || chart_input
+            || self.task_templates.has_form()
             || self.notes.has_draft()
             || self.task_editor_open()
             || self.settings_open
@@ -5289,7 +5602,9 @@ impl eframe::App for BrowserApp {
         if self.notes.cancel_if_clicked_outside(ctx) {
             self.pending_note_input = false;
         }
-        self.cancel_task_if_clicked_outside(ctx);
+        // A click on another task can switch editors before the old one's
+        // collapsed layout moves that task away from a second click.
+        self.task_edit_handoff = self.cancel_task_if_clicked_outside(ctx);
         self.process_draft_events(ctx);
         self.process_settings_events();
         if self.ordered_input.has_pending() {
@@ -5425,9 +5740,11 @@ impl eframe::App for BrowserApp {
                 if self.task_editor_open() {
                     self.cancel_task_edit();
                 }
-                let list_editor = self.task_list_rename.take().is_some()
+                let template_editor = self.task_templates.cancel();
+                let list_editor = template_editor
+                    || self.task_list_rename.take().is_some()
                     || self.task_list_remove.take().is_some();
-                self.cancel_task_area_split(ctx);
+                self.cancel_task_note_drag(ctx);
                 if !list_editor && !self.timeline.cancel_gesture() {
                     self.expanded = false;
                 }
@@ -5442,6 +5759,7 @@ impl eframe::App for BrowserApp {
                     }
                 });
             }
+            self.task_list_shortcuts(ctx);
             self.task_selection_shortcuts(ctx);
             let editing_text = ctx
                 .memory(|memory| memory.focused())

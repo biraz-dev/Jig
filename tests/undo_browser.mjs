@@ -153,7 +153,7 @@ try {
   await redoKey(current.page); await expectState(current.page, completed);
   await undoKey(current.page); await expectState(current.page, fixture);
   await taskControl(current.page, 4); await key(current.page, "Space");
-  await tab(current.page, 5); await key(current.page, "Space"); // Date, edit, None, Rose, Amber.
+  await tab(current.page, 4); await key(current.page, "Space"); // Title, None, Rose, Amber.
   const amber = structuredClone(fixture); amber.tasks[0].color = "amber";
   await expectState(current.page, amber);
   await undoKey(current.page); await expectState(current.page, fixture);
@@ -169,8 +169,8 @@ try {
   ];
   bulk.deadlines = bulk.tasks.map(task => ({ id: task.deadline, title: task.text, at: "2030-01-15T18:00:00Z" })); bulk.featured = 103;
   current = await open("undo-redo-bulk", bulk);
-  await tasks(current.page); await tab(current.page, 33); await key(current.page, "Space");
-  await tasks(current.page); await tab(current.page, 33); await key(current.page, "Space");
+  await tasks(current.page); await tab(current.page, 30); await key(current.page, "Space");
+  await tasks(current.page); await tab(current.page, 30); await key(current.page, "Space");
   const cleared = { ...structuredClone(bulk), tasks: [bulk.tasks[2]], deadlines: [bulk.deadlines[2]] };
   await expectState(current.page, cleared);
   await undoKey(current.page); await expectState(current.page, bulk);

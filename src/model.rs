@@ -62,6 +62,38 @@ pub struct TaskList {
     pub name: String,
 }
 
+/// Reusable checklist text and styling, without live task IDs or scheduling.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskTemplate {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TaskColor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskListTemplate {
+    pub id: u64,
+    pub name: String,
+    pub tasks: Vec<TaskTemplate>,
+}
+
+impl TaskListTemplate {
+    fn validate(&self) -> Result<()> {
+        if self.id == 0 || task_list_name(&self.name)? != self.name {
+            return Err("Invalid task list template ID or name".into());
+        }
+        for task in &self.tasks {
+            validate_title(&task.text)?;
+            if let Some(details) = &task.details {
+                validate_note_body(details)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn default_task_list_id() -> u64 {
     DEFAULT_TASK_LIST_ID
 }
@@ -218,6 +250,8 @@ pub struct State {
         skip_serializing_if = "is_default_task_lists"
     )]
     pub task_lists: Vec<TaskList>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_list_templates: Vec<TaskListTemplate>,
     pub tasks: Vec<Task>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
@@ -236,6 +270,7 @@ impl Default for State {
             preferences: Preferences::default(),
             history: vec![],
             task_lists: default_task_lists(),
+            task_list_templates: vec![],
             tasks: vec![],
             notes: vec![],
             draft: crate::draft::Draft::default(),
@@ -379,6 +414,16 @@ impl State {
             let name = task_list_name(&list.name)?;
             if name != list.name || !list_names.insert(name.to_lowercase()) {
                 return Err("Task list names must be trimmed and unique".into());
+            }
+        }
+        let mut template_ids = HashSet::new();
+        let mut template_names = HashSet::new();
+        for template in &self.task_list_templates {
+            template.validate()?;
+            if !template_ids.insert(template.id)
+                || !template_names.insert(template.name.to_lowercase())
+            {
+                return Err("Duplicate task list template ID or name".into());
             }
         }
         if self.notes.len() > MAX_NOTES {
@@ -676,11 +721,14 @@ impl State {
         Ok(id)
     }
 
-    /// Existing callers and legacy deadline-only records use the first list.
+    /// Legacy records and callers without a selected list use the oldest
+    /// surviving list, independently of the tabs' display order.
     pub fn default_list_id(&self) -> u64 {
         self.task_lists
-            .first()
-            .map_or(DEFAULT_TASK_LIST_ID, |list| list.id)
+            .iter()
+            .map(|list| list.id)
+            .min()
+            .unwrap_or(DEFAULT_TASK_LIST_ID)
     }
 
     pub fn task_list(&self, id: u64) -> Option<&TaskList> {
@@ -726,6 +774,107 @@ impl State {
             return Err("A task list with this name already exists".into());
         }
         self.task_lists[index].name = name;
+        Ok(())
+    }
+
+    /// Move a list to its final 1-based position without changing its records.
+    /// An unchanged position returns false so adapters can avoid an Undo entry.
+    pub fn move_task_list(&mut self, id: u64, position: usize) -> Result<bool> {
+        if position == 0 || position > self.task_lists.len() {
+            return Err("Position is 1-based and must be in the task lists".into());
+        }
+        let index = self
+            .task_lists
+            .iter()
+            .position(|list| list.id == id)
+            .ok_or("Task list not found")?;
+        if index == position - 1 {
+            return Ok(false);
+        }
+        let list = self.task_lists.remove(index);
+        self.task_lists.insert(position - 1, list);
+        Ok(true)
+    }
+
+    /// Capture a checklist without changing its live tasks or deadline records.
+    pub fn save_task_list_template(&mut self, list_id: u64, name: &str) -> Result<u64> {
+        if self.task_list(list_id).is_none() {
+            return Err("Task list not found".into());
+        }
+        let name = task_list_name(name)?;
+        let folded_name = name.to_lowercase();
+        if self
+            .task_list_templates
+            .iter()
+            .any(|template| template.name.to_lowercase() == folded_name)
+        {
+            return Err("A task list template with this name already exists".into());
+        }
+        let id = self
+            .task_list_templates
+            .iter()
+            .map(|template| template.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("No available task list template IDs")?;
+        let mut tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|task| task.list_id == list_id)
+            .map(|task| TaskTemplate {
+                text: task.text.clone(),
+                details: task.details.clone(),
+                color: task.color,
+            })
+            .collect();
+        if list_id == self.default_list_id() {
+            let linked: HashSet<_> = self.tasks.iter().filter_map(|task| task.deadline).collect();
+            tasks.extend(
+                self.deadlines
+                    .iter()
+                    .filter(|deadline| !linked.contains(&deadline.id))
+                    .map(|deadline| TaskTemplate {
+                        text: deadline.title.clone(),
+                        details: None,
+                        color: None,
+                    }),
+            );
+        }
+        let template = TaskListTemplate { id, name, tasks };
+        template.validate()?;
+        self.task_list_templates.push(template);
+        Ok(id)
+    }
+
+    /// Create an unchecked, unscheduled checklist with fresh task IDs. Commit
+    /// only after the complete list has been created and validated.
+    pub fn instantiate_task_list_template(&mut self, id: u64, name: &str) -> Result<u64> {
+        let template = self
+            .task_list_templates
+            .iter()
+            .find(|template| template.id == id)
+            .ok_or("Task list template not found")?;
+        let mut next = self.clone();
+        let list = next.add_task_list(name)?;
+        for item in &template.tasks {
+            next.add_task_to_list(list, &item.text)?;
+            let task = next.tasks.last_mut().ok_or("Task not found")?;
+            task.details = item.details.clone();
+            task.color = item.color;
+        }
+        next.validate()?;
+        *self = next;
+        Ok(list)
+    }
+
+    pub fn remove_task_list_template(&mut self, id: u64) -> Result<()> {
+        let index = self
+            .task_list_templates
+            .iter()
+            .position(|template| template.id == id)
+            .ok_or("Task list template not found")?;
+        self.task_list_templates.remove(index);
         Ok(())
     }
 

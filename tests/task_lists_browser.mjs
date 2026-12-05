@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { inflateRawSync } from "node:zlib";
 import { chromium } from "playwright";
 import { installFrameFence, waitForAppPaint } from "./browser_frames.mjs";
 
@@ -138,9 +139,30 @@ async function selectList(scene, index, combine = false) {
 async function focusListControl(scene, control) {
   await resetTasks(scene);
   const count = (await lists(scene)).length;
-  const add = count < 5 ? 1 : 0;
-  const offset = control === "+" ? 1 : control === "−" ? add + 1 : add + 2;
+  const offset = control === "+" ? 1 : control === "−" ? 2 : 3;
   await tab(scene.page, headerTargets(scene) + count + offset);
+}
+async function openListMenu(scene) {
+  await focusListControl(scene, "+");
+  const owner = await focusedControlPoint(scene.page, 180, 24);
+  await key(scene.page, "Space");
+  return owner;
+}
+async function focusListMenuItem(scene, index) {
+  const owner = await openListMenu(scene);
+  const found = [];
+  for (let attempt = 0; attempt < 18; attempt++) {
+    if (attempt > 0) await tab(scene.page);
+    const point = await readFocusedControlPoint(scene.page, Math.min(scene.page.viewportSize().height - 2, owner.bottom + 500), 8,
+      [77, 49, 39], { exclude: owner, maxWidth: scene.page.viewportSize().width - 12 });
+    if (!point || point.top <= owner.bottom || found.some(previous => Math.abs(previous.x - point.x) < 2 && Math.abs(previous.y - point.y) < 2)) continue;
+    found.push(point);
+    if (found.length === index + 1) {
+      console.log("Task-list + menu pointer target:", JSON.stringify({ index, owner, item: point }));
+      return { owner, item: point };
+    }
+  }
+  assert.fail(`The + menu must expose enabled action ${index}; observed ${JSON.stringify(found)}`);
 }
 async function replaceEditor(page, text) {
   await page.waitForFunction(() => document.activeElement?.tagName === "INPUT", undefined, { timeout: 10000, polling: 25 });
@@ -164,6 +186,59 @@ async function focusedControlPoint(page, limit = 180, minHeight = 10, fill = [77
     await paint(page);
   } while (Date.now() < until);
   assert.ok(point, "A focused list control must be visibly identifiable for touch/cap checks");
+}
+async function listTabPoint(scene, index, selected = []) {
+  await focusList(scene, index);
+  const data = await lists(scene);
+  const shades = [[37, 33, 30], [44, 39, 35], [50, 44, 39], [40, 36, 33], [47, 42, 38]];
+  const rank = data.map(list => list.id).sort((a, b) => a - b).indexOf(data[index].id);
+  const colors = selected.length > 1 && selected.includes(data[index].id)
+    ? [shades[rank]] : [[77, 49, 39], [67, 42, 34]];
+  for (const color of colors) {
+    const point = await readFocusedControlPoint(scene.page, 150, 24, color);
+    if (point) return point;
+  }
+  assert.fail(`Task-list tab ${index} must remain visible and focusable`);
+}
+async function previewTabDrag(scene, from, to) {
+  await scene.page.mouse.move(from.x, from.y); await scene.page.mouse.down(); await paint(scene.page);
+  await scene.page.mouse.move(to.x, to.y, { steps: 8 }); await paint(scene.page);
+}
+function odsState(bytes) {
+  const end = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(end >= 0, "A Jig backup must be a real ODS ZIP file");
+  let offset = bytes.readUInt32LE(end + 16);
+  for (let index = 0; index < bytes.readUInt16LE(end + 10); index++) {
+    assert.equal(bytes.readUInt32LE(offset), 0x02014b50);
+    const method = bytes.readUInt16LE(offset + 10), size = bytes.readUInt32LE(offset + 20);
+    const nameLength = bytes.readUInt16LE(offset + 28), extraLength = bytes.readUInt16LE(offset + 30), commentLength = bytes.readUInt16LE(offset + 32);
+    const name = bytes.subarray(offset + 46, offset + 46 + nameLength).toString("utf8");
+    if (name === "jig/state.json") {
+      const local = bytes.readUInt32LE(offset + 42);
+      assert.equal(bytes.readUInt32LE(local), 0x04034b50);
+      const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
+      const content = bytes.subarray(start, start + size);
+      assert.ok(method === 0 || method === 8);
+      return JSON.parse((method === 8 ? inflateRawSync(content) : content).toString("utf8")).state;
+    }
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  assert.fail("The real ODS download must contain Jig's complete portable state");
+}
+async function downloadOds(scene) {
+  await resetTasks(scene);
+  const event = scene.page.waitForEvent("download");
+  await key(scene.page, "Control+s");
+  const download = await event;
+  assert.equal(download.suggestedFilename(), "jig.ods");
+  return readFile(await download.path());
+}
+async function confirmImport(scene, data, expected) {
+  const before = await state(scene.page);
+  await scene.page.locator("#jig-import").setInputFiles({ name: "sample-list-work.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(data)) });
+  await scene.page.waitForTimeout(1200); await expectState(scene.page, before, "Import must wait for review");
+  await resetTasks(scene); await tab(scene.page, 6); await key(scene.page, "Space");
+  await expectState(scene.page, expected, "Confirmed import must restore exact list order and reusable templates");
 }
 async function readFocusedControlPoint(page, limit, minHeight, fill = [77, 49, 39], options = {}) {
   // The ordinary keyboard-focused button has Jig's active graphite fill.
@@ -292,7 +367,7 @@ async function expectBars(page, names) {
 async function focusRowControl(scene, offset) {
   await resetTasks(scene);
   const count = (await lists(scene)).length;
-  const strip = count + (count > 1 ? (count < 5 ? 3 : 2) : 1);
+  const strip = count + (count > 1 ? 3 : 1);
   await tab(scene.page, headerTargets(scene) + strip + 2 + offset); // Gantt chart, Save .ods.
 }
 async function taskInputPoint(page) {
@@ -389,27 +464,24 @@ try {
   progress("load an older file, create five named lists and enforce the cap");
   current = await open("task-lists-legacy", legacy);
   assert.equal(await raw(current.page), JSON.stringify(legacy), "Opening older work must not rewrite it or duplicate its tasks");
+  let blankMenuOffset;
   for (const name of ["Home", "Show", "Costs", "Notes"]) {
-    await focusListControl(current, "+");
+    const blank = await focusListMenuItem(current, 0);
+    blankMenuOffset = { x: blank.item.x - blank.owner.left, y: blank.item.y - blank.owner.bottom };
     await key(current.page, "Space");
     await replaceEditor(current.page, name);
     await key(current.page, "Enter");
     await current.page.waitForFunction(({ key, name }) => JSON.parse(localStorage.getItem(key)).task_lists?.some(list => list.name === name), { key: storageKey, name });
     if (name === "Notes") {
-      // The + moves with the tabs. At the cap it is skipped by keyboard focus,
-      // so locate it between the actual last tab and enabled minus button.
-      await focusList(current, 4);
-      // A selected tab keeps its selection fill even while keyboard-focused.
-      const lastTab = await focusedControlPoint(current.page, 180, 24, [67, 42, 34]);
-      await focusListControl(current, "−");
-      const remove = await focusedControlPoint(current.page);
-      assert.ok(remove.left - lastTab.right >= 28 && remove.left - lastTab.right <= 60,
-        "The disabled + must sit directly between the final tab and the remove button");
-      const addPoint = { x: (lastTab.right + remove.left) / 2, y: remove.y };
+      // + remains available at the cap for saving/managing templates; its
+      // New blank list item stays in place but cannot create a sixth list.
       const before = await raw(current.page);
-      await current.page.mouse.click(addPoint.x, addPoint.y);
+      const add = await openListMenu(current);
+      await current.page.mouse.click(add.left + blankMenuOffset.x, add.bottom + blankMenuOffset.y);
       await paint(current.page);
-      assert.equal(await raw(current.page), before, "The disabled + must not create a sixth list");
+      assert.equal(await raw(current.page), before, "The disabled New blank list action must not create a sixth list");
+      assert.notEqual(await current.page.evaluate(() => document.activeElement?.tagName), "INPUT", "The capped creation action must not open a new-list editor");
+      await key(current.page, "Escape");
     }
   }
   assert.equal((await lists(current)).length, 5);
@@ -430,6 +502,142 @@ try {
   await expectState(current.page, five, "Five list names and existing work must survive reload");
   await current.context.close();
 
+  progress("drag task-list tabs without changing active work, memberships or the featured countdown");
+  current = await open("task-list-tab-order", fixture);
+  await selectList(current, 1);
+  await selectList(current, 2, true);
+  const firstTab = await listTabPoint(current, 0, [2, 3]);
+  const lastTab = await listTabPoint(current, 2, [2, 3]);
+  const beforeFirst = { x: firstTab.left + 2, y: firstTab.y };
+  await previewTabDrag(current, lastTab, beforeFirst);
+  await expectState(current.page, fixture, "A tab's insertion preview must not save or move its tasks before release");
+  await key(current.page, "Escape"); await current.page.mouse.up(); await paint(current.page);
+  await key(current.page, "Control+z");
+  await expectState(current.page, fixture, "Escape-cancelled tab dragging must leave portable state and Undo untouched");
+  await previewTabDrag(current, lastTab, beforeFirst);
+  await current.page.mouse.move(beforeFirst.x, firstTab.bottom + 100); await current.page.mouse.up(); await paint(current.page);
+  await expectState(current.page, fixture, "Releasing below the tab strip must cancel rather than reorder a list");
+  await previewTabDrag(current, lastTab, beforeFirst);
+  await current.page.mouse.up(); await paint(current.page);
+  const tabOrder = { ...structuredClone(fixture), task_lists: [fixture.task_lists[2], fixture.task_lists[0], fixture.task_lists[1]].map(list => structuredClone(list)) };
+  await expectState(current.page, tabOrder, "A tab drop must only change task_lists order, preserving task IDs, metadata, record order and the featured task");
+  const tabOrderBars = await expectBars(current.page, ["amber", "sage"]);
+  assert.ok(tabOrderBars.amberShade > 100 && tabOrderBars.sageShade > 100,
+    "Reordered combined tabs must retain each list's original quiet shade and visible Gantt work");
+  assert.ok(tabOrderBars.amber.top < tabOrderBars.sage.top, "Reordering tabs must not reorder the tasks or Gantt entries within a combined view");
+  const activeInput = await taskInputPoint(current.page);
+  assert.ok(activeInput);
+  await current.page.mouse.click(activeInput.x, activeInput.y); await paint(current.page);
+  await replaceEditor(current.page, "Sample: active list after tab reorder"); await key(current.page, "Enter");
+  const activeAfterTabDrag = await state(current.page);
+  assert.deepEqual(activeAfterTabDrag.tasks.at(-1), { id: 302, text: "Sample: active list after tab reorder", complete: false, list_id: 3 },
+    "Dragging another position must retain Show as the active destination for new work");
+  assert.deepEqual(activeAfterTabDrag.tasks.slice(0, -1), fixture.tasks);
+  await undo(current, tabOrder);
+  await key(current.page, "Control+z"); await expectState(current.page, fixture, "One Undo must restore the complete tab order");
+  await key(current.page, "Control+z"); await expectState(current.page, fixture, "Preview and cancellation must create no additional Undo entries");
+  await key(current.page, "Control+Shift+z"); await expectState(current.page, tabOrder, "Redo must restore the tab move together without changing memberships");
+  await capture(current.page, "task-lists-tab-order");
+  await boot(current, true); await expectState(current.page, tabOrder, "Custom tab order must survive refresh");
+  await expectBars(current.page, ["rose"]); // The original default list stays Studio, even though Show is now first.
+  await focusList(current, 0); await key(current.page, "Alt+ArrowRight");
+  const keyboardTabOrder = { ...structuredClone(fixture), task_lists: [fixture.task_lists[0], fixture.task_lists[2], fixture.task_lists[1]].map(list => structuredClone(list)) };
+  await expectState(current.page, keyboardTabOrder, "Alt+Right must move only the focused tab one position");
+  await expectBars(current.page, ["rose"]);
+  await focusList(current, 1); await key(current.page, "Alt+ArrowLeft");
+  await expectState(current.page, tabOrder, "Alt+Left must move the same tab back without selecting it");
+  await focusList(current, 0); await key(current.page, "Alt+ArrowLeft");
+  await expectState(current.page, tabOrder, "Moving the first tab left must be a no-op");
+  await key(current.page, "Control+z"); await expectState(current.page, keyboardTabOrder, "A boundary no-op must not consume an Undo level");
+  await key(current.page, "Control+z"); await expectState(current.page, tabOrder);
+  await key(current.page, "Control+Shift+z"); await expectState(current.page, keyboardTabOrder);
+  await key(current.page, "Control+Shift+z"); await expectState(current.page, tabOrder);
+  assert.deepEqual(await exportData(current), tabOrder, "JSON export must preserve tab order with exact original task records");
+  const reorderedOds = await downloadOds(current);
+  assert.deepEqual(odsState(reorderedOds), tabOrder, "A real ODS backup must preserve tab order and all original records");
+  await confirmImport(current, fixture, fixture);
+  await current.page.locator("#jig-ods-import").setInputFiles({ name: "sample-list-order.ods", mimeType: "application/vnd.oasis.opendocument.spreadsheet", buffer: reorderedOds });
+  await current.page.waitForTimeout(1500); await expectState(current.page, fixture, "ODS import must still wait for confirmation");
+  await resetTasks(current); await tab(current.page, 6); await key(current.page, "Space");
+  await expectState(current.page, tabOrder, "ODS import must restore the saved tab order exactly");
+  await current.context.close();
+
+  progress("save reusable list templates and instantiate fresh unchecked work without old schedules");
+  const templateSource = structuredClone(fixture);
+  templateSource.tasks[0].complete = true;
+  templateSource.tasks[0].details = "Sample: casting checklist\nBring the camera and record dimensions.";
+  templateSource.tasks.push({ id: 4, text: "Sample: pack studio tools", complete: false, color: "blue", details: "Sample: keep this full reusable note\nFinal character: Z" });
+  current = await open("task-list-templates", templateSource);
+  await focusListMenuItem(current, 1); await key(current.page, "Space"); // New blank, Save current list.
+  await replaceEditor(current.page, "Sample: cancelled template"); await key(current.page, "Escape");
+  await expectState(current.page, templateSource, "Cancelling a template name must not save anything or modify the source list");
+  await key(current.page, "Control+z"); await expectState(current.page, templateSource);
+  await focusListMenuItem(current, 1); await key(current.page, "Space");
+  await replaceEditor(current.page, "Opening"); await key(current.page, "Enter");
+  const savedTemplate = { id: 1, name: "Opening", tasks: [
+    { text: templateSource.tasks[0].text, details: templateSource.tasks[0].details, color: "rose" },
+    { text: templateSource.tasks[3].text, details: templateSource.tasks[3].details, color: "blue" },
+  ] };
+  const savedTemplates = { ...structuredClone(templateSource), task_list_templates: [savedTemplate] };
+  await expectState(current.page, savedTemplates, "Saving a list template must capture every task's text, details, color and order without changing live completion, dates or the countdown");
+  await undo(current, templateSource);
+  await key(current.page, "Control+z"); await expectState(current.page, templateSource, "Saving one template must create exactly one Undo entry");
+  await key(current.page, "Control+Shift+z"); await expectState(current.page, savedTemplates);
+  await focusListMenuItem(current, 3); await key(current.page, "Space"); // New blank, Opening, ×, Save current.
+  await replaceEditor(current.page, "Pointer ");
+  await tab(current.page);
+  const templateSavePoint = await focusedControlPoint(current.page, 400, 8);
+  await key(current.page, "Shift+Tab"); await key(current.page, "Control+End");
+  await current.page.keyboard.type("Z");
+  await current.page.mouse.click(templateSavePoint.x, templateSavePoint.y); // No paint after the final naming character.
+  await paint(current.page);
+  const pointerTemplate = { ...structuredClone(savedTemplates), task_list_templates: [structuredClone(savedTemplate), { ...structuredClone(savedTemplate), id: 2, name: "Pointer Z" }] };
+  await expectState(current.page, pointerTemplate, "An immediate pointer Save must retain the final queued template-name character and save no partial source changes");
+  await undo(current, savedTemplates);
+  const useTemplate = await focusListMenuItem(current, 1); // New blank, Opening, ×, Save current.
+  const useOffset = { x: useTemplate.item.x - useTemplate.owner.left, y: useTemplate.item.y - useTemplate.owner.bottom };
+  await key(current.page, "Space");
+  const firstTemplateUse = { ...structuredClone(savedTemplates),
+    task_lists: [...structuredClone(templateSource.task_lists), { id: 4, name: "Opening" }],
+    tasks: [...structuredClone(templateSource.tasks),
+      { id: 302, text: savedTemplate.tasks[0].text, complete: false, color: "rose", details: savedTemplate.tasks[0].details, list_id: 4 },
+      { id: 303, text: savedTemplate.tasks[1].text, complete: false, color: "blue", details: savedTemplate.tasks[1].details, list_id: 4 },
+    ],
+  };
+  await expectState(current.page, firstTemplateUse, "Using a template must create a new independent list and fresh unchecked task IDs with no inherited deadlines or start dates");
+  await undo(current, savedTemplates);
+  await key(current.page, "Control+Shift+z"); await expectState(current.page, firstTemplateUse, "One Redo must restore the entire new list and its fresh tasks");
+  await focusListMenuItem(current, 1); await key(current.page, "Space");
+  const cappedTemplates = { ...structuredClone(firstTemplateUse),
+    task_lists: [...structuredClone(firstTemplateUse.task_lists), { id: 5, name: "Opening (2)" }],
+    tasks: [...structuredClone(firstTemplateUse.tasks),
+      { id: 304, text: savedTemplate.tasks[0].text, complete: false, color: "rose", details: savedTemplate.tasks[0].details, list_id: 5 },
+      { id: 305, text: savedTemplate.tasks[1].text, complete: false, color: "blue", details: savedTemplate.tasks[1].details, list_id: 5 },
+    ],
+  };
+  await expectState(current.page, cappedTemplates, "Repeated use must choose a unique list name and fresh task IDs while keeping the saved template and all originals intact");
+  const cappedMenu = await openListMenu(current);
+  await current.page.mouse.click(cappedMenu.left + useOffset.x, cappedMenu.bottom + useOffset.y); await paint(current.page);
+  await expectState(current.page, cappedTemplates, "The five-list cap must disable template instantiation without changing either template or live work");
+  await key(current.page, "Escape");
+  await focusListMenuItem(current, 1); await key(current.page, "Space"); // At cap only ×, Save current are enabled.
+  await replaceEditor(current.page, "Sample: save is still available at the cap"); await key(current.page, "Escape");
+  await expectState(current.page, cappedTemplates, "The cap must still allow naming a saved template and cancelling it");
+  await focusListMenuItem(current, 0); await key(current.page, "Space");
+  const removedTemplate = structuredClone(cappedTemplates); delete removedTemplate.task_list_templates;
+  await expectState(current.page, removedTemplate, "Deleting a saved template must leave every instantiated list, task, schedule and featured ID intact");
+  await undo(current, cappedTemplates);
+  await key(current.page, "Control+Shift+z"); await expectState(current.page, removedTemplate);
+  await undo(current, cappedTemplates);
+  await openListMenu(current); await capture(current.page, "task-lists-templates"); await key(current.page, "Escape");
+  await boot(current, true); await expectState(current.page, cappedTemplates, "Saved templates and independent lists must survive refresh");
+  assert.deepEqual(await exportData(current), cappedTemplates, "JSON export must include the same reusable templates and exact live work");
+  const templateOds = await downloadOds(current);
+  assert.deepEqual(odsState(templateOds), cappedTemplates, "A real ODS backup must include saved templates and instantiated list IDs");
+  await confirmImport(current, templateSource, templateSource);
+  await confirmImport(current, cappedTemplates, cappedTemplates);
+  await current.context.close();
+
   progress("filter one list, then combine lists with Shift and retain their distinct row shades");
   current = await open("task-lists-combined", fixture);
   const original = await raw(current.page);
@@ -445,7 +653,7 @@ try {
   progress("select task rows and reorder visible work with the keyboard without changing hidden lists");
   await focusRowControl(current, 4);
   const firstSelectable = await focusedControlPoint(current.page, 520);
-  await focusRowControl(current, 10); // Two dated single-task lists: second row's color.
+  await focusRowControl(current, 9); // Two dated single-task lists: second row's color, after the first title.
   const secondSelectable = await focusedControlPoint(current.page, 520);
   await current.page.mouse.click(secondSelectable.right + 35, secondSelectable.y); await paint(current.page);
   assert.notEqual(await current.page.evaluate(() => document.activeElement?.tagName), "INPUT", "A single task click must select its row without opening the editor");
@@ -484,7 +692,7 @@ try {
   progress("drag a task grip between combined lists without changing membership or saving the preview");
   await focusRowControl(current, 1);
   const firstRow = await focusedControlPoint(current.page, 520);
-  await focusRowControl(current, 7); // Each visible dated task has six controls in its own list.
+  await focusRowControl(current, 6); // Each visible dated task has five controls, including its title.
   const lastRow = await focusedControlPoint(current.page, 520);
   const taskGrip = { x: firstRow.left - 18, y: firstRow.y };
   assert.ok(Number.isFinite(lastRow.rowBottom), "The combined task row must expose its full shaded frame");
@@ -511,8 +719,8 @@ try {
 
   progress("add new work to the last selected list in a combined view");
   await resetTasks(current);
-  // Header, strip6, commands2, two dated rows with six controls each, input.
-  await tab(current.page, headerTargets(current) + 21);
+  // Header, strip6, commands2, two dated rows with five controls each, input.
+  await tab(current.page, headerTargets(current) + 19);
   await replaceEditor(current.page, "Sample: active list check");
   await key(current.page, "Enter");
   await current.page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).tasks.length === 4, storageKey);
@@ -562,7 +770,7 @@ try {
   await selectList(current, 0); // Reopen Studio, whose task moved to Home.
   // Reload resets in-memory Undo, so test an independent second edit on Home.
   await selectList(current, 1);
-  await focusRowControl(current, 6); await key(current.page, "Space");
+  await focusRowControl(current, 5); await key(current.page, "Enter"); // Focused title opens the unified editor.
   await replaceEditor(current.page, "Sample: one atomic revision");
   await tab(current.page); await replaceEditor(current.page, "2026-11-03 17:15");
   await key(current.page, "Enter");
@@ -575,7 +783,7 @@ try {
   await key(current.page, "Control+z"); await expectState(current.page, moved, "One combined edit must create exactly one Undo entry");
 
   progress("cancel all staged Task fields with Escape or an outside click while preserving Redo");
-  await focusRowControl(current, 6); await key(current.page, "Space");
+  await focusRowControl(current, 5); await key(current.page, "Enter"); // Focused title opens the unified editor.
   await replaceEditor(current.page, "Sample: discard this name");
   await tab(current.page); await replaceEditor(current.page, "2026-12-01 14:00");
   await key(current.page, "Escape");
@@ -583,7 +791,7 @@ try {
   await key(current.page, "Control+Shift+z");
   await expectState(current.page, secondRevision, "Opening and cancelling a Task edit must preserve the preceding Redo branch");
   await undo(current, moved);
-  await focusRowControl(current, 6); await key(current.page, "Space");
+  await focusRowControl(current, 5); await key(current.page, "Enter"); // Focused title opens the unified editor.
   await replaceEditor(current.page, "Sample: outside cancellation");
   await tab(current.page); await replaceEditor(current.page, "2026-12-02 14:00");
   await current.page.keyboard.type("Z");
@@ -709,8 +917,36 @@ try {
   await expectState(current.page, imported, "Imported lists must survive another restart");
   await current.context.close();
 
-  progress("combine lists using the touch-friendly Multi toggle");
+  progress("drag list tabs with real touch and cancel without committing on touch cancellation");
   current = await open("task-lists-mobile", fixture, true);
+  const touchHomeTab = await listTabPoint(current, 1);
+  const touchShowTab = await listTabPoint(current, 2);
+  const touchTabSession = await current.context.newCDPSession(current.page);
+  const tabTouch = (type, point) => touchTabSession.send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" || type === "touchCancel" ? [] : [{ ...point, radiusX: 1, radiusY: 1, force: 1, id: 1 }],
+  });
+  const beginTouchTabDrag = async () => {
+    const from = { x: touchShowTab.x, y: touchShowTab.y }, to = { x: touchHomeTab.left + 12, y: touchHomeTab.y };
+    await tabTouch("touchStart", from); await paint(current.page);
+    for (let step = 1; step <= 8; step++) {
+      await tabTouch("touchMove", { x: from.x + (to.x - from.x) * step / 8, y: from.y + (to.y - from.y) * step / 8 });
+      await current.page.waitForTimeout(25);
+    }
+    await paint(current.page);
+  };
+  await beginTouchTabDrag(); await expectState(current.page, fixture, "A real touch tab preview must not save before release");
+  await tabTouch("touchCancel"); await paint(current.page);
+  await key(current.page, "Control+z"); await expectState(current.page, fixture, "Cancelling a tab touch must not change order, memberships or Undo");
+  await beginTouchTabDrag(); await expectState(current.page, fixture);
+  await tabTouch("touchEnd"); await paint(current.page);
+  const phoneTabOrder = { ...structuredClone(fixture), task_lists: [fixture.task_lists[0], fixture.task_lists[2], fixture.task_lists[1]].map(list => structuredClone(list)) };
+  await expectState(current.page, phoneTabOrder, "A completed phone tab drag must preserve every original task and only move its list tab");
+  await expectBars(current.page, ["rose"]);
+  await capture(current.page, "task-lists-tab-order-mobile");
+  await undo(current, fixture);
+  await touchTabSession.detach();
+
+  progress("combine lists using the touch-friendly Multi toggle");
   await focusList(current, 1);
   const home = await focusedControlPoint(current.page, 180, 24);
   await focusList(current, 2);
@@ -752,7 +988,7 @@ try {
   progress("reorder tasks through the phone grip and cancel a real touch drag safely");
   await focusRowControl(current, 1);
   const touchFirst = await focusedControlPoint(current.page, 520);
-  await focusRowControl(current, 7);
+  await focusRowControl(current, 6);
   const touchLast = await focusedControlPoint(current.page, 520);
   const touchFrom = { x: touchLast.left - 18, y: touchLast.y };
   const touchTo = { x: touchFirst.x + 110, y: touchFirst.top + 2 };
@@ -1004,10 +1240,10 @@ try {
   progress("delete completed work only from the selected list and undo it");
   const bulk = structuredClone(fixture); bulk.tasks[0].complete = true; bulk.tasks[1].complete = true;
   current = await open("task-lists-bulk", bulk);
-  await focusRowControl(current, 8); // Completed row5, input/+2, bulk1.
+  await focusRowControl(current, 7); // Completed row4, input/+2, bulk1.
   await key(current.page, "Space");
   await resetTasks(current, false);
-  await tab(current.page, headerTargets(current) + 16); // Keep confirmation open; it replaces the bulk button.
+  await tab(current.page, headerTargets(current) + 15); // Keep confirmation open; it replaces the bulk button.
   await key(current.page, "Space");
   const cleared = structuredClone(bulk); cleared.tasks.shift(); cleared.deadlines.shift();
   await expectState(current.page, cleared, "Bulk deletion must retain completed work in unselected lists and all featured work");
@@ -1015,7 +1251,7 @@ try {
   await current.context.close();
 
   assert.deepEqual(issues, [], "Task-list changes must stay local and produce no app errors");
-  console.log("Task-list browser checks passed: legacy state, five-list cap, create/rename/remove with task preservation, repeated-minus confirmation by mouse/keyboard/touch with cancellation and tab-switch disarming, single/Shift/touch combinations and distinct Gantt shades, single-click row boxes, bounded Up/Down selection and atomic visible-slot Ctrl+Up ordering, mouse/touch grip reorder with release-only commits/cancellation/atomic Undo, double-click unified name/details/list/timed-date editing with atomic Save/Undo, Escape/outside cancellation retaining Redo, compact boxed × deletion, linked date/completion edits and scoped completed removal, stable scoped due-date sorting, and completed-task moves to chosen lists through mouse/keyboard/touch with menu cancellation, single/Multi scope, selected destinations, preserved records and featured work, atomic Undo/Redo, refresh and JSON round trips.");
+  console.log("Task-list browser checks passed: legacy state, five-list cap, compact + creation/templates menu, mouse/touch list-tab reorder with release-only commits, Escape/outside/touch cancellation and Alt+arrows, preserved active/multi selections, stable list shades/memberships/countdown, template snapshots, fresh unchecked unscheduled instantiation, unique names, cap-safe creation, template deletion with atomic Undo/Redo, list/template refresh and JSON/ODS round trips, create/rename/remove with task preservation, repeated-minus confirmation by mouse/keyboard/touch with cancellation and tab-switch disarming, single/Shift/touch combinations and distinct Gantt shades, single-click row boxes, bounded Up/Down selection and atomic visible-slot Ctrl+Up ordering, mouse/touch grip reorder with release-only commits/cancellation/atomic Undo, double-click and focused-title Enter editing without Date/Edit buttons, with atomic name/details/list/timed-date Save/Undo, Escape/outside cancellation retaining Redo, compact boxed × deletion, linked date/completion edits and scoped completed removal, stable scoped due-date sorting, and completed-task moves to chosen lists through mouse/keyboard/touch with menu cancellation, single/Multi scope, selected destinations, preserved records and featured work, atomic Undo/Redo, refresh and JSON round trips.");
 } catch (error) {
   console.error(`Task-list browser checks failed during: ${phase}`, error);
   if (current && !current.page.isClosed()) await capture(current.page, "task-lists-failure").catch(() => {});

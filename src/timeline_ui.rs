@@ -360,12 +360,11 @@ impl TimelinePanel {
                             }
                             let list = state.task_list(row.list_id);
                             let shade = if combined {
-                                let index = state
-                                    .task_lists
-                                    .iter()
-                                    .position(|list| list.id == row.list_id)
-                                    .unwrap_or(0);
-                                web_theme::task_list_fill_for(ui.ctx(), index)
+                                web_theme::task_list_fill_for_id(
+                                    ui.ctx(),
+                                    &state.task_lists,
+                                    row.list_id,
+                                )
                             } else {
                                 colors.bg
                             };

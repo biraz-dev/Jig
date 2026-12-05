@@ -244,3 +244,13 @@ pub fn task_list_fill_for(ctx: &egui::Context, index: usize) -> Color32 {
         }))
     }
 }
+
+/// Display order can change without reassigning a list's combined-view shade.
+pub fn task_list_fill_for_id(
+    ctx: &egui::Context,
+    lists: &[jig::model::TaskList],
+    id: u64,
+) -> Color32 {
+    let rank = lists.iter().filter(|list| list.id < id).count();
+    task_list_fill_for(ctx, rank)
+}

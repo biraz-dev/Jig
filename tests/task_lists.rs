@@ -70,6 +70,185 @@ fn list_names_and_five_list_cap_are_validated_before_mutation() {
 }
 
 #[test]
+fn moving_list_tabs_changes_only_their_order_and_uses_final_positions() {
+    let mut state = State::default();
+    let first = state.default_list_id();
+    let studio = state.add_task_list("Studio").unwrap();
+    let home = state.add_task_list("Home").unwrap();
+    let show = state.add_task_list("Show").unwrap();
+    let archive = state.add_task_list("Archive").unwrap();
+    let dated = state.add_task_to_list(studio, "Photograph work").unwrap();
+    state
+        .set_task_schedule(
+            dated,
+            Some("2026-11-15T09:00:13-05:00"),
+            Some("2026-11-20T18:00:37-05:00"),
+        )
+        .unwrap();
+    state.set_task_color(dated, Some(TaskColor::Rose)).unwrap();
+    state
+        .set_task_details(dated, Some("Keep the full task details"))
+        .unwrap();
+    state.feature_task(dated).unwrap();
+    let done = state.add_task_to_list(home, "Order clay").unwrap();
+    state.toggle_task(done).unwrap();
+    state.add_task_to_list(first, "Undated work").unwrap();
+    state.add_note("Keep this note").unwrap();
+    state
+        .set_entry(None, "Old calendar entry", "2026-11-20")
+        .unwrap();
+    state.workbook = Some(Workbook::default());
+    let before = snapshot(&state);
+
+    for (id, position, order) in [
+        (first, 5, [studio, home, show, archive, first]),
+        (show, 1, [show, studio, home, archive, first]),
+        (archive, 3, [show, studio, archive, home, first]),
+        (first, 2, [show, first, studio, archive, home]),
+    ] {
+        assert!(state.move_task_list(id, position).unwrap());
+        let mut expected = before.clone();
+        expected["task_lists"] = Value::Array(
+            order
+                .iter()
+                .map(|id| {
+                    before["task_lists"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|list| list["id"] == *id)
+                        .unwrap()
+                        .clone()
+                })
+                .collect(),
+        );
+        assert_eq!(snapshot(&state), expected, "Only tab order may change");
+        assert_eq!(state.default_list_id(), first);
+        state.validate().unwrap();
+    }
+}
+
+#[test]
+fn invalid_and_unchanged_tab_moves_do_not_mutate_state() {
+    let mut state = State::default();
+    let first = state.default_list_id();
+    assert!(!state.move_task_list(first, 1).unwrap());
+    state.add_task_list("Studio").unwrap();
+    state.add_task_list("Home").unwrap();
+    state.add_task("Keep this task").unwrap();
+    let before = snapshot(&state);
+    for (id, position) in [(first, 0), (first, 4), (first, usize::MAX), (999, 1)] {
+        assert!(state.move_task_list(id, position).is_err());
+        assert_eq!(snapshot(&state), before);
+    }
+    for (index, id) in state
+        .task_lists
+        .iter()
+        .map(|list| list.id)
+        .enumerate()
+        .collect::<Vec<_>>()
+    {
+        assert!(!state.move_task_list(id, index + 1).unwrap());
+        assert_eq!(
+            snapshot(&state),
+            before,
+            "A no-op must not create an Undo step"
+        );
+    }
+}
+
+#[test]
+fn reordered_tabs_roundtrip_without_reassigning_legacy_deadlines() {
+    let mut state = State::default();
+    let original = state.default_list_id();
+    let studio = state.add_task_list("Studio").unwrap();
+    let home = state.add_task_list("Home").unwrap();
+    let legacy = state
+        .set_deadline(None, "Legacy opening", "2026-11-20T18:00:37Z")
+        .unwrap();
+    state.feature(legacy).unwrap();
+    state.workbook = Some(Workbook::default());
+    let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let before = snapshot(&state);
+    assert!(state.move_task_list(home, 1).unwrap());
+    assert!(state.move_task_list(original, 3).unwrap());
+    assert_eq!(
+        state
+            .task_lists
+            .iter()
+            .map(|list| list.id)
+            .collect::<Vec<_>>(),
+        [home, studio, original]
+    );
+    assert!(
+        state.tasks.is_empty(),
+        "Reordering must not materialize legacy tasks"
+    );
+    let reordered = snapshot(&state);
+    let json = State::from_json(&serde_json::to_string(&state).unwrap()).unwrap();
+    let ods = read_ods(&save_ods(&state).unwrap())
+        .unwrap()
+        .embedded_state
+        .unwrap();
+    for restored in [&state, &json, &ods] {
+        assert_eq!(snapshot(restored), reordered);
+        assert_eq!(restored.default_list_id(), original);
+        let calendar = restored.tasks_on_date(day, &Utc);
+        assert_eq!(calendar.len(), 1);
+        assert_eq!(calendar[0].task_id, None);
+        assert_eq!(calendar[0].list_id, original);
+        let rows = timeline::rows_for_lists(restored, &Utc, &[original]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].deadline_id, Some(legacy));
+        assert!(timeline::rows_for_lists(restored, &Utc, &[home]).is_empty());
+    }
+    let added = state.add_task("CLI task after reordering").unwrap();
+    assert_eq!(
+        state
+            .tasks
+            .iter()
+            .find(|task| task.id == added)
+            .unwrap()
+            .list_id,
+        original
+    );
+    state = State::from_json(&before.to_string()).unwrap();
+    assert_eq!(
+        snapshot(&state),
+        before,
+        "An Undo snapshot restores tab order and records together"
+    );
+}
+
+#[test]
+fn legacy_default_remains_the_oldest_surviving_list_after_reordering_and_removal() {
+    let mut state = State::default();
+    let original = state.default_list_id();
+    let studio = state.add_task_list("Studio").unwrap();
+    let home = state.add_task_list("Home").unwrap();
+    state.move_task_list(home, 1).unwrap();
+    state.remove_task_list(original, studio).unwrap();
+    assert_eq!(state.default_list_id(), studio);
+    assert_eq!(state.task_lists[0].id, home);
+    let added = state.add_task("Keep the fallback stable").unwrap();
+    assert_eq!(
+        state
+            .tasks
+            .iter()
+            .find(|task| task.id == added)
+            .unwrap()
+            .list_id,
+        studio
+    );
+    assert_eq!(
+        State::from_json(&serde_json::to_string(&state).unwrap())
+            .unwrap()
+            .default_list_id(),
+        studio
+    );
+}
+
+#[test]
 fn moving_and_removing_lists_preserves_tasks_dates_colors_and_countdown() {
     let mut state = State::default();
     let first = state.default_list_id();
@@ -129,7 +308,7 @@ fn moving_and_removing_lists_preserves_tasks_dates_colors_and_countdown() {
     state.validate().unwrap();
 
     // Removing the original default list is valid. Old CLI callers subsequently
-    // add to the first surviving list, and legacy deadlines follow that list.
+    // add to the oldest surviving list, and legacy deadlines follow that list.
     state.remove_task_list(first, home).unwrap();
     assert_eq!(state.default_list_id(), home);
     let added = state.add_task("Pack tools").unwrap();

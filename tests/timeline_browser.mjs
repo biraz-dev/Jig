@@ -885,9 +885,10 @@ try {
   const legacyOnly = { ...structuredClone(fixture), tasks: [], deadlines: [structuredClone(fixture.deadlines.at(-1))], featured: 107 };
   current = await open("timeline-legacy-checklist", legacyOnly);
   await tasks(current.page);
-  await tab(current.page, 15); await key(current.page, "Space"); // Header6, Tasks/+, Gantt/ODS, then star/check/×/color/date.
+  await tab(current.page, 15); await key(current.page, "Enter"); // Header6, Tasks/+, Gantt/ODS, then star/check/×/color/title.
   await current.page.waitForFunction(() => document.activeElement?.tagName === "INPUT", undefined, { polling: 25 });
-  assert.equal(await raw(current.page), JSON.stringify(legacyOnly), "Opening the checklist date field must not save a migrated record");
+  await tab(current.page); // Name -> Due in the same editor.
+  assert.equal(await raw(current.page), JSON.stringify(legacyOnly), "Opening the checklist title and focusing Due must not save a migrated record");
   await key(current.page, "Escape"); // Cancel the untouched combined task form.
   assert.deepEqual(await exportData(current.page), legacyOnly, "Cancelling must preserve the actual in-memory legacy document without creating a task");
   await key(current.page, "Control+z"); await key(current.page, "Control+Shift+z");

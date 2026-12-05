@@ -375,12 +375,28 @@ backups still follow their existing schedule after saved changes or reopening.
 Task lists appear as horizontal tabs, with a maximum of five. Click a tab to show
 one list; **Shift-click** tabs to combine them. Combined views use subtly different
 row shades while retaining each task's deadline color. **Multi** enables the same
-selection on touchscreens. **+** adds a list, double-clicking its name (or **F2**
+selection on touchscreens. **+ → New blank list** adds a list; double-clicking its name (or **F2**
 on a focused tab) renames it. Click **−** to ask to remove the active list, then
 click **−** again or **Remove** to confirm. **Cancel** or **Esc** dismisses the
 confirmation. The +/− controls sit beside the tabs. Removing a list moves its
 tasks into a remaining list; the last list cannot be removed.
 Tasks, their dates and the featured countdown are preserved.
+
+Drag a tab to reorder the lists; the insertion marker previews its destination.
+Release saves one Undo step. **Esc**, a cancelled touch or dropping outside the
+tab strip discards the move. **Alt-Left/Alt-Right** moves a focused tab by one
+position. The order survives refresh and travels in JSON and ODS backups.
+Active and combined selections, list shading and task records stay with their lists.
+
+For recurring checklists, choose **+ → Save current list as template…** and name
+it. The same menu lists saved templates: choose one to create an independent
+list with fresh, unchecked tasks. Templates retain all tasks, including completed
+ones, their details, colors and order; new copies have no dates or featured star.
+The source list is unchanged. Template names get a suffix when a live list already
+uses that name. **×** removes a saved template; Undo restores it. The five-list
+limit applies to open lists, so saved templates remain available after a list is
+removed. Templates are stored locally with the document and included in JSON and
+Jig ODS backups; older documents work without them.
 
 New tasks go into the active list. The task editor can move an existing task to
 another list. Reorder and clear-completed actions apply to the visible lists.
@@ -390,11 +406,14 @@ moves the selection through the visible tasks without changing saved data.
 **Ctrl-Up/Ctrl-Down** moves the selected task one position, updates the Gantt
 order and saves one Undo step. Tasks in hidden lists stay in place.
 
-Double-click a task's text, or choose **edit**, to open its inline editor. Text,
-details, list, Start and Due share one **Save**. **Enter** saves; **Shift-Enter**
+Double-click a task's text, or focus its title with **Tab** and press **Enter**,
+to open its inline editor. **Enter** also opens the selected task after using
+**Up/Down**. Due dates appear as plain text beside task names.
+Text, details, list, Start and Due share one **Save**. **Enter** saves; **Shift-Enter**
 adds a line in Details. **Escape**, **Cancel**, or clicking outside discards the
-whole edit without changing saved data or Undo/Redo. The date control opens the
-same editor with Due focused. A completed edit is one Undo step.
+whole edit without changing saved data or Undo/Redo. Clicking another task while
+editing discards the old draft and opens that task's editor. A completed edit is
+one Undo step.
 
 **Move all completed** opens a destination-list picker for the selected lists.
 Choose a list to move their completed tasks in one action; dates, colors, details

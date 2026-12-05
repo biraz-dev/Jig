@@ -316,6 +316,22 @@ tasks, and moves completed tasks to the bottom. Equal due dates retain their
 order. The Gantt follows the same saved order; one Undo restores it. Sorting is
 explicit, so manual ordering still works afterward. Sort can also link older
 standalone deadline rows on request, reusing their existing deadline IDs.
+
+Task-list tabs can be dragged to an insertion marker, or moved with Alt-Left/Right
+when focused. Dragging previews only; release saves one Undo step. Escape,
+cancelled touch and an outside drop leave the document alone. Tab order is part
+of the existing list data, independent of active or combined selection. List
+shades follow list identity, and implicit legacy deadlines remain in their
+original list when tabs move.
+
+The existing **+** menu offers a blank list and reusable templates. **Save current
+list as template…** opens a small inline name form. Templates keep task text,
+details, colors and order, including completed tasks; using one creates fresh,
+unchecked and unscheduled tasks in a new list. Existing tasks, deadlines and
+featured selection are untouched. Saved templates live in the same portable
+state, round-trip through JSON and Jig ODS, and can be removed with Undo. The
+five-list cap limits active lists rather than saved templates.
+
 **Move all completed** opens a menu of destination lists, with a count of tasks
 that would move to each. It acts on the selected lists, including Multi views.
 Choosing a destination saves one undoable move, preserving task order, dates,
@@ -376,8 +392,11 @@ journal. The calendar icon beside either date field opens a month picker with a
 local 24-hour HH:MM time. Browsing and selecting days only change the picker;
 Use date updates the draft. Save or Enter commits the name, details, list and
 schedule together in one Undo step. Shift-Enter adds a line in Details. Escape,
-Cancel or clicking outside discards the whole edit. Double-clicking task text,
-its edit control or its date control opens this same editor. The boxed × beside
+Cancel or clicking outside discards the whole edit. Double-click task text, or
+Tab to its title and press Enter, to open this editor. Enter also opens a task
+selected with Up/Down. Clicking another task while editing cancels the old draft
+and opens that task's editor. Due dates remain visible as plain text; task rows
+have no date or edit buttons. The boxed × beside
 the completion checkbox deletes the task; the old del control is removed.
 
 Clicking task text or empty row space outlines the selected task. Up/Down moves

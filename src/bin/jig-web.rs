@@ -43,6 +43,10 @@ mod timeline_ui;
 mod notes_ui;
 
 #[cfg(target_arch = "wasm32")]
+#[path = "../task_templates_ui.rs"]
+mod task_templates_ui;
+
+#[cfg(target_arch = "wasm32")]
 #[path = "../spreadsheet_ui.rs"]
 mod spreadsheet_ui;
 

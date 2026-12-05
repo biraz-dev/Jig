@@ -194,14 +194,15 @@ async function expectCalculation(page, expression, result, length, unit) {
 }
 async function focusFirstTaskControl(page, control) {
   await resetFocus(page); await navigateKey(page, "Control+Alt+2");
-  // Six header/footer controls, Tasks/+, Gantt/Save, then star/check/×/color/date.
-  const controls = { delete: 13, date: 15 };
+  // Six header/footer controls, Tasks/+, Gantt/Save, then star/check/×/color/title.
+  const controls = { delete: 13, title: 15 };
   assert.ok(Object.hasOwn(controls, control), `Unknown first-task control: ${control}`);
   await tab(page, controls[control]);
 }
 async function openTaskDates(page) {
-  await focusFirstTaskControl(page, "date"); await navigateKey(page, "Space");
+  await focusFirstTaskControl(page, "title"); await navigateKey(page, "Enter");
   await page.waitForFunction(() => document.activeElement?.tagName === "INPUT", undefined, { polling: 25 });
+  await tab(page); // The unified editor opens on Name; Due follows it.
 }
 async function firstTaskDeletePoint(page) {
   await focusFirstTaskControl(page, "delete");
@@ -613,7 +614,7 @@ try {
   progress("browse Calendar without assigning a draft, then pick a due day through the shared editor");
   await openTaskDates(calendarPick.page);
   assert.equal(await calendarPick.page.evaluate(() => sessionStorage.getItem("jig.drafts.v1")), null,
-    "Opening an unchanged date editor with Space must not type its activation key into Due");
+    "Opening an unchanged task through its title must consume Enter without creating a draft");
   const monthDueField = await imeCursor(calendarPick.page);
   await navigateKey(calendarPick.page, "Control+Alt+t");
   await openMonthFromStrip(calendarPick.page, true);

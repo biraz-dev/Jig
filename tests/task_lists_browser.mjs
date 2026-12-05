@@ -583,7 +583,12 @@ try {
   await undo(current, templateSource);
   await key(current.page, "Control+z"); await expectState(current.page, templateSource, "Saving one template must create exactly one Undo entry");
   await key(current.page, "Control+Shift+z"); await expectState(current.page, savedTemplates);
-  await focusListMenuItem(current, 3); await key(current.page, "Space"); // New blank, Opening, ×, Save current.
+  const deleteTemplate = await focusListMenuItem(current, 2); // New blank, Opening, ×, Save current.
+  const deleteTemplateOffset = { x: deleteTemplate.item.x - deleteTemplate.owner.left, y: deleteTemplate.item.y - deleteTemplate.owner.bottom };
+  await key(current.page, "Escape");
+  const saveTemplate = await focusListMenuItem(current, 3);
+  const saveTemplateOffset = { x: saveTemplate.item.x - saveTemplate.owner.left, y: saveTemplate.item.y - saveTemplate.owner.bottom };
+  await key(current.page, "Space");
   await replaceEditor(current.page, "Pointer ");
   await tab(current.page);
   const templateSavePoint = await focusedControlPoint(current.page, 400, 8);
@@ -620,10 +625,16 @@ try {
   await current.page.mouse.click(cappedMenu.left + useOffset.x, cappedMenu.bottom + useOffset.y); await paint(current.page);
   await expectState(current.page, cappedTemplates, "The five-list cap must disable template instantiation without changing either template or live work");
   await key(current.page, "Escape");
-  await focusListMenuItem(current, 1); await key(current.page, "Space"); // At cap only ×, Save current are enabled.
+  // Disabled creation actions change popup keyboard traversal at the cap.
+  // Reuse the real menu targets measured above, anchored to its current +.
+  const cappedSaveMenu = await openListMenu(current);
+  await current.page.mouse.click(cappedSaveMenu.left + saveTemplateOffset.x, cappedSaveMenu.bottom + saveTemplateOffset.y);
+  await paint(current.page);
   await replaceEditor(current.page, "Sample: save is still available at the cap"); await key(current.page, "Escape");
   await expectState(current.page, cappedTemplates, "The cap must still allow naming a saved template and cancelling it");
-  await focusListMenuItem(current, 0); await key(current.page, "Space");
+  const cappedDeleteMenu = await openListMenu(current);
+  await current.page.mouse.click(cappedDeleteMenu.left + deleteTemplateOffset.x, cappedDeleteMenu.bottom + deleteTemplateOffset.y);
+  await paint(current.page);
   const removedTemplate = structuredClone(cappedTemplates); delete removedTemplate.task_list_templates;
   await expectState(current.page, removedTemplate, "Deleting a saved template must leave every instantiated list, task, schedule and featured ID intact");
   await undo(current, cappedTemplates);

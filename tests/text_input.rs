@@ -252,3 +252,243 @@ fn opening_guard_removes_one_paired_space_without_discarding_other_edits() {
         });
     });
 }
+
+struct Handoff {
+    ctx: Context,
+    ordered: text_input::OrderedInput,
+    guard: text_input::ClickGuard,
+    opened: bool,
+    converted: bool,
+    original: String,
+    draft: String,
+}
+
+impl Handoff {
+    fn new() -> Self {
+        Self {
+            ctx: Context::default(),
+            ordered: text_input::OrderedInput::default(),
+            guard: text_input::ClickGuard::default(),
+            opened: false,
+            converted: false,
+            original: String::new(),
+            draft: String::new(),
+        }
+    }
+
+    fn target() -> Pos2 {
+        egui::pos2(80.0, 50.0)
+    }
+
+    fn frame(&mut self, events: Vec<Event>, time: f64) {
+        let mut raw = input(events);
+        raw.time = Some(time);
+        self.ordered.process(&self.ctx, &mut raw, true, false, &[]);
+        self.guard.filter(&self.ctx, &mut raw);
+        let _ = self.ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let control = Rect::from_center_size(Self::target(), egui::vec2(100.0, 24.0));
+                let field = Rect::from_min_size(egui::pos2(10.0, 90.0), egui::vec2(200.0, 24.0));
+                if self.opened {
+                    self.converted |= ui.put(control, egui::Button::new("To Note")).clicked();
+                    ui.put(
+                        field,
+                        TextEdit::singleline(&mut self.draft).id(Id::new("new-task-name")),
+                    );
+                } else {
+                    ui.put(
+                        field,
+                        TextEdit::singleline(&mut self.original).id(Id::new("old-task-name")),
+                    );
+                    if ui.put(control, egui::Button::new("Task B")).clicked() {
+                        // Closing A and opening B reflows To Note onto this
+                        // same point on the next paint.
+                        self.opened = true;
+                        self.guard.arm(ctx);
+                        ctx.memory_mut(|memory| memory.request_focus(Id::new("new-task-name")));
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn handoff_continuation_never_reaches_the_new_to_note_button() {
+    for coalesced in [false, true] {
+        let mut app = Handoff::new();
+        app.frame(vec![], 0.0);
+        app.ctx
+            .memory_mut(|memory| memory.request_focus(Id::new("old-task-name")));
+        app.frame(vec![Event::PointerMoved(Handoff::target())], 0.01);
+        if coalesced {
+            let events = [
+                vec![Event::Text("z".into())],
+                click(Handoff::target()),
+                click(Handoff::target()),
+                vec![Event::Text("keep typing".into())],
+            ]
+            .concat();
+            app.frame(events, 0.02);
+            app.frame(vec![], 0.03); // First deferred click opens B.
+            app.frame(vec![], 0.04); // Guard filters the restored second click.
+            assert_eq!(app.original, "z");
+            assert_eq!(app.draft, "keep typing");
+        } else {
+            app.frame(click(Handoff::target()), 0.02);
+            app.frame(click(Handoff::target()), 0.10);
+            app.frame(vec![Event::Text("keep typing".into())], 0.11);
+            assert_eq!(app.draft, "keep typing");
+        }
+        assert!(app.opened);
+        assert!(!app.converted, "coalesced: {coalesced}");
+        assert!(!app.ordered.has_pending());
+
+        // Only the continuation was consumed: a later intentional click works.
+        app.frame(click(Handoff::target()), 0.5);
+        assert!(app.converted);
+    }
+}
+
+fn armed_guard() -> (Context, text_input::ClickGuard) {
+    let ctx = Context::default();
+    let mut raw = input(click(Handoff::target()));
+    raw.time = Some(1.0);
+    let mut guard = text_input::ClickGuard::default();
+    let _ = ctx.run(raw, |ctx| guard.arm(ctx));
+    (ctx, guard)
+}
+
+#[test]
+fn continuation_guard_keeps_split_releases_and_all_other_input() {
+    let (ctx, mut guard) = armed_guard();
+    let continuation = click(Handoff::target());
+    let edits = vec![
+        Event::Text("name".into()),
+        Event::Paste(" pasted".into()),
+        key(Key::ArrowLeft, Modifiers::NONE).remove(0),
+    ];
+    let mut press = input([vec![continuation[0].clone()], edits.clone()].concat());
+    press.time = Some(1.08);
+    guard.filter(&ctx, &mut press);
+    assert_eq!(press.events, edits);
+
+    let mut release = input(vec![continuation[1].clone()]);
+    release.time = Some(1.8); // Never leak a release when its press was removed.
+    guard.filter(&ctx, &mut release);
+    assert!(release.events.is_empty());
+
+    let mut next = input(continuation.clone());
+    next.time = Some(1.81);
+    guard.filter(&ctx, &mut next);
+    assert_eq!(next.events, continuation);
+}
+
+#[test]
+fn unrelated_delayed_and_cleared_clicks_are_unchanged() {
+    for case in ["elsewhere", "late", "clear"] {
+        let (ctx, mut guard) = armed_guard();
+        let mut events = click(Handoff::target());
+        let mut time = 1.08;
+        match case {
+            "elsewhere" => events = click(Handoff::target() + egui::vec2(20.0, 0.0)),
+            "late" => time = 1.5,
+            "clear" => guard.clear(),
+            _ => unreachable!(),
+        }
+        let mut raw = input(events.clone());
+        raw.time = Some(time);
+        guard.filter(&ctx, &mut raw);
+        assert_eq!(raw.events, events, "{case}");
+
+        let mut returning = input(click(Handoff::target()));
+        returning.time = Some(time + 0.01);
+        guard.filter(&ctx, &mut returning);
+        assert_eq!(returning.events, click(Handoff::target()), "{case}");
+    }
+}
+
+fn touch(id: u64, phase: egui::TouchPhase, position: Pos2) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(7),
+        id: egui::TouchId(id),
+        phase,
+        pos: position,
+        force: None,
+    }
+}
+
+#[test]
+fn touch_continuation_removes_its_whole_sequence_and_preserves_other_touches() {
+    for coalesced in [false, true] {
+        let ctx = Context::default();
+        let mut guard = text_input::ClickGuard::default();
+        let point = Handoff::target();
+        let mut first = input(vec![
+            click(point)[0].clone(),
+            touch(1, egui::TouchPhase::Start, point),
+            click(point)[1].clone(),
+            Event::PointerGone,
+            touch(1, egui::TouchPhase::End, point),
+        ]);
+        first.time = Some(1.0);
+        let _ = ctx.run(first, |ctx| guard.arm(ctx));
+
+        let pointer = click(point);
+        let start = vec![pointer[0].clone(), touch(2, egui::TouchPhase::Start, point)];
+        let other = touch(3, egui::TouchPhase::Start, point + egui::vec2(20.0, 0.0));
+        let finish = vec![
+            touch(2, egui::TouchPhase::Move, point),
+            pointer[1].clone(),
+            Event::PointerGone,
+            touch(2, egui::TouchPhase::End, point),
+            Event::Text("still editing".into()),
+            other.clone(),
+        ];
+        if !coalesced {
+            let mut raw = input(start.clone());
+            raw.time = Some(1.08);
+            guard.filter(&ctx, &mut raw);
+            assert!(raw.events.is_empty());
+            let _ = ctx.run(raw, |_| {});
+        }
+        let mut raw = input(if coalesced {
+            [start, finish].concat()
+        } else {
+            finish
+        });
+        raw.time = Some(1.09);
+        guard.filter(&ctx, &mut raw);
+        assert_eq!(
+            raw.events,
+            [
+                Event::PointerGone,
+                Event::Text("still editing".into()),
+                other,
+            ]
+        );
+        let _ = ctx.run(raw, |ctx| {
+            ctx.input(|input| {
+                assert!(!input.pointer.primary_down());
+                assert!(input.any_touches());
+            });
+        });
+        let _ = ctx.run(input(vec![touch(3, egui::TouchPhase::End, point)]), |ctx| {
+            assert!(!ctx.input(|input| input.any_touches()));
+        });
+    }
+}
+
+#[test]
+fn focus_loss_clears_the_continuation_guard() {
+    let (ctx, mut guard) = armed_guard();
+    let mut blur = input(vec![]);
+    blur.focused = false;
+    blur.time = Some(1.04);
+    guard.filter(&ctx, &mut blur);
+    let events = click(Handoff::target());
+    let mut raw = input(events.clone());
+    raw.time = Some(1.08);
+    guard.filter(&ctx, &mut raw);
+    assert_eq!(raw.events, events);
+}

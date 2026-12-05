@@ -248,6 +248,7 @@ pub struct BrowserApp {
     task_editor_rect: Option<(egui::Rect, egui::Rect)>,
     task_outside_check_pass: Option<u64>,
     task_edit_handoff: bool,
+    task_handoff_click: crate::text_input::ClickGuard,
     task_calendar_rect: Option<egui::Rect>,
     task_calendar_header_rect: Option<egui::Rect>,
     focus_task_input: bool,
@@ -405,6 +406,7 @@ impl BrowserApp {
             task_editor_rect: None,
             task_outside_check_pass: None,
             task_edit_handoff: false,
+            task_handoff_click: crate::text_input::ClickGuard::default(),
             task_calendar_rect: None,
             task_calendar_header_rect: None,
             focus_task_input: false,
@@ -900,6 +902,7 @@ impl BrowserApp {
     }
 
     fn reset_document_session(&mut self) {
+        self.task_handoff_click.clear();
         self.task_templates.cancel();
         self.reveal_task_list = None;
         egui::DragAndDrop::clear_payload(&self.ctx);
@@ -1033,6 +1036,7 @@ impl BrowserApp {
     }
 
     fn reset_editors(&mut self) {
+        self.task_handoff_click.clear();
         self.task_templates.cancel();
         self.reveal_task_list = None;
         egui::DragAndDrop::clear_payload(&self.ctx);
@@ -3728,6 +3732,7 @@ impl BrowserApp {
     }
 
     fn cancel_task_edit(&mut self) {
+        self.task_handoff_click.clear();
         self.task_edit = None;
         self.task_edit_original = None;
         self.task_edit_list = None;
@@ -3799,6 +3804,13 @@ impl BrowserApp {
             ctx.request_repaint();
         }
         outside
+    }
+
+    fn edit_task_from_row(&mut self, target: TaskEditorTarget, ctx: &egui::Context) {
+        self.edit_task_target(target, ctx);
+        if self.task_edit_handoff && self.task_editor_open() {
+            self.task_handoff_click.arm(ctx);
+        }
     }
 
     fn edit_task_target(&mut self, target: TaskEditorTarget, ctx: &egui::Context) {
@@ -4600,7 +4612,7 @@ impl BrowserApp {
                                         || title.clicked()
                                             && !ui.input(|input| input.pointer.any_click())
                                     {
-                                        self.edit_task_target(target, ui.ctx());
+                                        self.edit_task_from_row(target, ui.ctx());
                                     }
                                     if combined {
                                         if let Some(list) = self.state.task_list(row.list_id) {
@@ -4657,7 +4669,7 @@ impl BrowserApp {
                         if header.response.double_clicked()
                             || header.response.clicked() && self.task_edit_handoff
                         {
-                            self.edit_task_target(target, ui.ctx());
+                            self.edit_task_from_row(target, ui.ctx());
                         }
                         if ui.rect_contains_pointer(header.response.rect)
                             && ui.input(|input| input.pointer.primary_pressed())
@@ -5586,6 +5598,7 @@ impl eframe::App for BrowserApp {
         .map(|action| self.settings.binding(action));
         self.ordered_input
             .process(ctx, input, protect, sheet_commands, &sheet_navigation);
+        self.task_handoff_click.filter(ctx, input);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

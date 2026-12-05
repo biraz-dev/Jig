@@ -1,6 +1,147 @@
 //! Preserve native editor event order when text and navigation share a frame.
-use eframe::egui::{Context, Event, Key, PointerButton, RawInput, TextEdit, TouchPhase};
+use eframe::egui::{
+    Context, Event, Key, PointerButton, Pos2, RawInput, TextEdit, TouchDeviceId, TouchId,
+    TouchPhase,
+};
 use jig::app_settings::Chord;
+
+/// Protect a newly opened editor from the rest of its opening double click.
+#[derive(Default)]
+pub struct ClickGuard {
+    click: Option<GuardedClick>,
+    pointer_down: bool,
+    touch: Option<(TouchDeviceId, TouchId)>,
+}
+
+struct GuardedClick {
+    position: Pos2,
+    time: f64,
+    delay: f64,
+    distance: f32,
+    matched: bool,
+    pointer_seen: bool,
+}
+
+impl ClickGuard {
+    pub fn arm(&mut self, ctx: &Context) {
+        self.clear();
+        let (position, time) = ctx.input(|input| (input.pointer.interact_pos(), input.time));
+        if let Some(position) = position {
+            let (delay, distance) = ctx.options(|options| {
+                (
+                    options.input_options.max_double_click_delay,
+                    options.input_options.max_click_dist,
+                )
+            });
+            self.click = Some(GuardedClick {
+                position,
+                time,
+                delay,
+                distance,
+                matched: false,
+                pointer_seen: false,
+            });
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Filter after OrderedInput has restored any deferred events, and before
+    /// egui starts its pass. Only the opening click's immediate continuation is
+    /// removed; keyboard input and clicks elsewhere retain their normal order.
+    pub fn filter(&mut self, ctx: &Context, input: &mut RawInput) {
+        if !input.focused {
+            self.clear();
+            return;
+        }
+        let time = input
+            .time
+            .unwrap_or_else(|| ctx.input(|old| old.time) + f64::from(input.predicted_dt));
+        if self
+            .click
+            .as_ref()
+            .is_some_and(|click| !click.matched && time - click.time >= click.delay)
+        {
+            self.click = None;
+        }
+        input.events.retain(|event| {
+            if let Event::Touch {
+                device_id,
+                id,
+                phase,
+                ..
+            } = event
+            {
+                if self.touch == Some((*device_id, *id)) {
+                    if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                        self.touch = None;
+                        if *phase == TouchPhase::Cancel {
+                            self.pointer_down = false;
+                        }
+                    }
+                    return false;
+                }
+            }
+            match event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    if let Some(click) = self.click.as_mut().filter(|click| {
+                        !click.pointer_seen && pos.distance(click.position) <= click.distance
+                    }) {
+                        click.matched = true;
+                        click.pointer_seen = true;
+                        self.pointer_down = true;
+                        false
+                    } else {
+                        self.click = None;
+                        self.pointer_down = false;
+                        true
+                    }
+                }
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.pointer_down => {
+                    self.pointer_down = false;
+                    false
+                }
+                Event::Touch {
+                    device_id,
+                    id,
+                    phase: TouchPhase::Start,
+                    pos,
+                    ..
+                } if self.touch.is_none() => {
+                    if let Some(click) = self
+                        .click
+                        .as_mut()
+                        .filter(|click| pos.distance(click.position) <= click.distance)
+                    {
+                        click.matched = true;
+                        self.touch = Some((*device_id, *id));
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            }
+        });
+        if self.click.as_ref().is_some_and(|click| click.matched)
+            && !self.pointer_down
+            && self.touch.is_none()
+        {
+            self.click = None;
+        }
+    }
+}
 
 pub fn has_edit_events(ctx: &Context) -> bool {
     ctx.input(|input| input.events.iter().any(edits_text))
